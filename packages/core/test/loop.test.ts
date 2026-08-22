@@ -1,0 +1,190 @@
+// Loop invariants, driven against a fake provider and an in-memory store: on a
+// tool call, an interrupt mid-tool, and a context-exceeded error, every tool_use
+// must end paired, the session must replay to a valid state, and nothing may
+// throw past the loop.
+
+import { test, expect } from "bun:test"
+import type { EngineEvent, TurnResult, Message } from "@adcode/protocol"
+import { isToolResult, isToolUse } from "@adcode/protocol"
+import { run, type LoopDeps } from "../src/loop"
+import { createPermissionEngine } from "../src/permission"
+import type { ProviderEvent } from "../src/provider"
+import { createFakeProvider } from "../src/providers/fake"
+import { createMemoryStore, replayMessages } from "../src/store"
+import type { Tool } from "../src/tool"
+
+// An always-allow gate so tests exercise the loop, not the prompt.
+const allowAll = createPermissionEngine(
+  () => "ask",
+  async () => "allow",
+)
+
+const echoTool: Tool = {
+  name: "echo",
+  description: "echo",
+  read_only: false,
+  concurrency_safe: true,
+  input_schema: { type: "object", properties: { text: { type: "string" } } },
+  async run(input) {
+    return { output: String(input.text ?? ""), is_error: false }
+  },
+}
+
+// A tool that blocks until aborted — lets a test interrupt mid-execution.
+function blockingTool(started: { resolve(): void }): Tool {
+  return {
+    name: "block",
+    description: "blocks until aborted",
+    read_only: false,
+    concurrency_safe: false,
+    input_schema: { type: "object", properties: {} },
+    run(_input, ctx) {
+      started.resolve()
+      return new Promise((resolve) => {
+        ctx.signal.addEventListener("abort", () => resolve({ output: "aborted", is_error: true }), { once: true })
+      })
+    },
+  }
+}
+
+async function drive(turns: ProviderEvent[][], tools: Tool[], signal: AbortSignal) {
+  const store = createMemoryStore()
+  const deps: LoopDeps = {
+    provider: createFakeProvider(turns),
+    store,
+    permission: allowAll,
+    tools,
+    cwd: process.cwd(),
+  }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+  const events: EngineEvent[] = []
+  const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "go" }] }]
+
+  const generator = run({ session_id, messages, deps, signal })
+  let step = await generator.next()
+  while (!step.done) {
+    events.push(step.value)
+    step = await generator.next()
+  }
+  const result: TurnResult = step.value
+  const stored = replayMessages(await store.read_events(session_id))
+  return { events, result, stored }
+}
+
+// The core invariant, asserted directly against the replayed conversation.
+function everyToolUseIsPaired(messages: Message[]) {
+  const use_ids = messages.flatMap((m) => m.content.filter(isToolUse)).map((b) => b.id)
+  const result_ids = new Set(messages.flatMap((m) => m.content.filter(isToolResult)).map((b) => b.tool_use_id))
+  return use_ids.every((id) => result_ids.has(id)) && use_ids.length === result_ids.size
+}
+
+test("a tool call runs and its result is paired and persisted", async () => {
+  const turns: ProviderEvent[][] = [
+    [{ type: "tool_call", id: "t1", name: "echo", input: { text: "hi" } }, { type: "done", stop_reason: "tool_use" }],
+    [{ type: "text", text: "done" }, { type: "done", stop_reason: "end_turn" }],
+  ]
+  const { result, stored } = await drive(turns, [echoTool], new AbortController().signal)
+
+  expect(result.reason).toBe("completed")
+  expect(everyToolUseIsPaired(stored)).toBe(true)
+  expect(stored.at(-1)).toEqual({ role: "assistant", content: [{ type: "text", text: "done" }] })
+})
+
+test("interrupt mid-tool still pairs the tool_use and replays valid", async () => {
+  const controller = new AbortController()
+  const started = Promise.withResolvers<void>()
+  const turns: ProviderEvent[][] = [
+    [{ type: "tool_call", id: "t1", name: "block", input: {} }, { type: "done", stop_reason: "tool_use" }],
+  ]
+
+  // Abort as soon as the tool signals it has started executing.
+  started.promise.then(() => controller.abort())
+  const { result, stored } = await drive(turns, [blockingTool(started)], controller.signal)
+
+  expect(result.reason).toBe("aborted")
+  expect(everyToolUseIsPaired(stored)).toBe(true)
+})
+
+test("context_exceeded compacts once and retries to completion", async () => {
+  const turns: ProviderEvent[][] = [
+    [{ type: "error", kind: "context_exceeded", message: "too long" }],
+    [{ type: "text", text: "recovered" }, { type: "done", stop_reason: "end_turn" }],
+  ]
+  const messages: Message[] = [
+    { role: "system", content: [{ type: "text", text: "sys" }] },
+    { role: "user", content: [{ type: "text", text: "old" }] },
+  ]
+  const store = createMemoryStore()
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+
+  const generator = run({ session_id, messages, deps, signal: new AbortController().signal })
+  const notices: string[] = []
+  let step = await generator.next()
+  while (!step.done) {
+    if (step.value.type === "notice") notices.push(step.value.text)
+    step = await generator.next()
+  }
+
+  expect(step.value.reason).toBe("completed")
+  expect(notices.some((n) => n.includes("compacted"))).toBe(true)
+})
+
+test("context_exceeded twice fails cleanly without throwing", async () => {
+  const turns: ProviderEvent[][] = [
+    [{ type: "error", kind: "context_exceeded", message: "too long" }],
+    [{ type: "error", kind: "context_exceeded", message: "still too long" }],
+  ]
+  const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "old" }] }]
+  const store = createMemoryStore()
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+
+  const generator = run({ session_id, messages, deps, signal: new AbortController().signal })
+  let step = await generator.next()
+  while (!step.done) step = await generator.next()
+
+  expect(step.value.reason).toBe("error")
+  expect(step.value.error).toBe("context_exceeded")
+})
+
+test("a denied tool still produces a paired error result", async () => {
+  const denyAll = createPermissionEngine(
+    () => "ask",
+    async () => "deny",
+  )
+  const turns: ProviderEvent[][] = [
+    [{ type: "tool_call", id: "t1", name: "echo", input: { text: "hi" } }, { type: "done", stop_reason: "tool_use" }],
+    [{ type: "text", text: "ok" }, { type: "done", stop_reason: "end_turn" }],
+  ]
+  const store = createMemoryStore()
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: denyAll, tools: [echoTool], cwd: process.cwd() }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+
+  const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal })
+  let step = await generator.next()
+  while (!step.done) step = await generator.next()
+
+  const stored = replayMessages(await store.read_events(session_id))
+  expect(everyToolUseIsPaired(stored)).toBe(true)
+  const denied = stored.flatMap((m) => m.content).filter(isToolResult)[0]
+  expect(denied?.is_error).toBe(true)
+  expect(denied?.output).toContain("denied")
+})
+
+test("max_turns caps a tool-calling loop that never ends", async () => {
+  // Every turn calls a tool, so the loop only stops on the cap.
+  const looping: ProviderEvent[][] = Array.from({ length: 10 }, () => [
+    { type: "tool_call", id: crypto.randomUUID(), name: "echo", input: { text: "x" } } as ProviderEvent,
+    { type: "done", stop_reason: "tool_use" } as ProviderEvent,
+  ])
+  const store = createMemoryStore()
+  const deps: LoopDeps = { provider: createFakeProvider(looping), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+
+  const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal, max_turns: 3 })
+  let step = await generator.next()
+  while (!step.done) step = await generator.next()
+
+  expect(step.value.reason).toBe("max_turns")
+})

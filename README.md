@@ -1,0 +1,69 @@
+# adcode
+
+A coding agent for the terminal, driven by local, open models. No API key, no cloud — the model
+runs on your machine.
+
+## Requirements
+
+- [Bun](https://bun.sh) ≥ 1.3
+- [Ollama](https://ollama.com) with a tool-capable model pulled (e.g. `ollama pull qwen2.5`),
+  only needed to run the agent live — the tests don't need it.
+
+## Quick start
+
+```sh
+bun install         # link the workspace packages
+bun test            # run the engine test suite
+bun start           # start the terminal agent (needs Ollama running)
+```
+
+Pick a model with `ADCODE_MODEL` (defaults to `qwen2.5`):
+
+```sh
+ADCODE_MODEL=qwen2.5 bun start
+```
+
+In the prompt, type a request; the agent streams its reply and asks before running any command.
+Ctrl-C interrupts the current turn without quitting. `/exit` quits.
+
+## Layout
+
+A Bun-workspaces monorepo, split by boundary:
+
+```
+packages/
+  protocol/   the wire contract — serializable types only (Message, EngineEvent)
+  core/       the headless engine — loop, providers, tools, permission, store
+  cli/        the terminal front end
+```
+
+Dependency direction: `protocol` depends on nothing; `core` depends on `protocol`; `cli` depends on
+both. New surfaces (web, desktop, mobile) and a Go control plane attach to `protocol` without
+touching the engine.
+
+## How it works
+
+The engine is a single async loop that **emits typed events** — a renderer consumes them, knowing
+nothing about the model, tools, or storage. A **provider** adapts a model backend (Ollama today) to
+a normalized event stream. **Tools** are capabilities the model can call; every call passes through
+a **permission** gate first. A **session** is an append-only log of events, so state is rebuilt by
+replaying it.
+
+Extending is adding an adapter behind an existing interface: a new provider (`ModelProvider`), a new
+tool (`Tool`), or a new store (`SessionStore`). The loop does not change.
+
+## Development
+
+```sh
+bun test            # tests
+bun run typecheck   # type-check (strict)
+```
+
+Both must pass before a change is done.
+
+## Docs
+
+- `CONVENTIONS.md` — how we write and document code
+- `TODOS.md` — engineering tasks
+- `reference/internal/` — architecture, decisions, roadmap, and the robustness checklist
+- `reference/` — study notes on the systems that informed this design

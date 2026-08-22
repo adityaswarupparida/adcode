@@ -1,0 +1,143 @@
+// The Ollama adapter. Talks to a local Ollama server's native /api/chat
+// streaming endpoint and normalizes it into ProviderEvents.
+//
+// Tool-call parsing lives here, not in the loop: Ollama returns structured
+// tool_calls for models that support them, and this adapter is where any
+// provider-specific quirk (including a model that emits a call as plain text)
+// gets normalized.
+
+import type { Message } from "@adcode/protocol"
+import { isToolResult, isToolUse } from "@adcode/protocol"
+import type { ModelProvider, ProviderErrorKind, ProviderEvent, ProviderRequest } from "../provider"
+
+export type OllamaConfig = {
+  model: string
+  host?: string
+  keep_alive?: string
+}
+
+// keep_alive keeps the model resident between turns so we don't eat a cold
+// reload each message — the local-model equivalent of a warm cache.
+export function createOllamaProvider(config: OllamaConfig): ModelProvider {
+  const host = config.host ?? "http://127.0.0.1:11434"
+  return {
+    name: `ollama:${config.model}`,
+    supports_tools: true,
+    async *stream(request, signal) {
+      const response = await fetch(`${host}/api/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: config.model,
+          messages: toOllamaMessages(request.messages),
+          tools: toOllamaTools(request.tools),
+          stream: true,
+          keep_alive: config.keep_alive ?? "5m",
+        }),
+        signal,
+      }).catch((error) => error as Error)
+
+      if (response instanceof Error) {
+        yield connectionError(response)
+        return
+      }
+      if (!response.ok || !response.body) {
+        yield { type: "error", kind: errorKindFromStatus(response.status), message: `ollama ${response.status}` }
+        return
+      }
+
+      yield* parseStream(response.body, signal)
+    },
+  }
+}
+
+// Ollama streams newline-delimited JSON objects. Each may carry a content delta
+// and/or tool_calls; the final one has done: true.
+async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<ProviderEvent> {
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let call_index = 0
+
+  for await (const chunk of body) {
+    if (signal.aborted) return
+    buffer += decoder.decode(chunk, { stream: true })
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const frame = parseFrame(trimmed)
+      if (!frame) {
+        yield { type: "error", kind: "malformed", message: "unparseable ollama frame" }
+        return
+      }
+
+      const text = frame.message?.content
+      if (text) yield { type: "text", text }
+
+      for (const call of frame.message?.tool_calls ?? []) {
+        call_index += 1
+        yield {
+          type: "tool_call",
+          id: `call_${call_index}`,
+          name: call.function.name,
+          input: call.function.arguments ?? {},
+        }
+      }
+
+      if (frame.done) {
+        yield { type: "done", stop_reason: call_index > 0 ? "tool_use" : "end_turn" }
+        return
+      }
+    }
+  }
+}
+
+type OllamaFrame = {
+  message?: {
+    content?: string
+    tool_calls?: { function: { name: string; arguments?: Record<string, unknown> } }[]
+  }
+  done?: boolean
+}
+
+function parseFrame(line: string): OllamaFrame | undefined {
+  try {
+    return JSON.parse(line) as OllamaFrame
+  } catch {
+    return undefined
+  }
+}
+
+function toOllamaMessages(messages: Message[]) {
+  return messages.map((message) => {
+    const text = message.content
+      .map((block) => (block.type === "text" ? block.text : isToolResult(block) ? block.output : ""))
+      .join("")
+    const tool_calls = message.content.filter(isToolUse).map((block) => ({
+      function: { name: block.name, arguments: block.input },
+    }))
+    return {
+      role: message.role,
+      content: text,
+      ...(tool_calls.length > 0 ? { tool_calls } : {}),
+    }
+  })
+}
+
+function toOllamaTools(tools: ProviderRequest["tools"]) {
+  return tools.map((tool) => ({
+    type: "function",
+    function: { name: tool.name, description: tool.description, parameters: tool.input_schema },
+  }))
+}
+
+function connectionError(error: Error): ProviderEvent {
+  return { type: "error", kind: "connection", message: `cannot reach ollama: ${error.message}` }
+}
+
+function errorKindFromStatus(status: number): ProviderErrorKind {
+  if (status === 404) return "connection"
+  return "unknown"
+}

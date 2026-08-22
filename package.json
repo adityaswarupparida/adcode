@@ -1,0 +1,16 @@
+{
+  "name": "@adcode/adcode",
+  "version": "0.0.1",
+  "type": "module",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "start": "bun run packages/cli/src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}
