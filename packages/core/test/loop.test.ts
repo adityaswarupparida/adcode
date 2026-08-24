@@ -4,6 +4,7 @@
 // throw past the loop.
 
 import { test, expect } from "bun:test"
+import { z } from "zod"
 import type { EngineEvent, TurnResult, Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
 import { run, type LoopDeps } from "../src/loop"
@@ -11,7 +12,8 @@ import { createPermissionEngine } from "../src/permission"
 import type { ProviderEvent } from "../src/provider"
 import { createFakeProvider } from "../src/providers/fake"
 import { createMemoryStore, replayMessages } from "../src/store"
-import type { Tool } from "../src/tool"
+import { createFileState } from "../src/file-state"
+import { defineTool, type Tool } from "../src/tool"
 
 // An always-allow gate so tests exercise the loop, not the prompt.
 const allowAll = createPermissionEngine(
@@ -19,43 +21,48 @@ const allowAll = createPermissionEngine(
   async () => "allow",
 )
 
-const echoTool: Tool = {
+const echoTool = defineTool({
   name: "echo",
   description: "echo",
+  input: z.object({ text: z.string().optional() }),
   read_only: false,
   concurrency_safe: true,
-  input_schema: { type: "object", properties: { text: { type: "string" } } },
   async run(input) {
-    return { output: String(input.text ?? ""), is_error: false }
+    return { output: input.text ?? "", is_error: false }
   },
-}
+})
 
 // A tool that blocks until aborted — lets a test interrupt mid-execution.
 function blockingTool(started: { resolve(): void }): Tool {
-  return {
+  return defineTool({
     name: "block",
     description: "blocks until aborted",
+    input: z.object({}),
     read_only: false,
     concurrency_safe: false,
-    input_schema: { type: "object", properties: {} },
     run(_input, ctx) {
       started.resolve()
       return new Promise((resolve) => {
         ctx.signal.addEventListener("abort", () => resolve({ output: "aborted", is_error: true }), { once: true })
       })
     },
-  }
+  })
 }
 
-async function drive(turns: ProviderEvent[][], tools: Tool[], signal: AbortSignal) {
-  const store = createMemoryStore()
-  const deps: LoopDeps = {
+function makeDeps(turns: ProviderEvent[][], tools: Tool[], store = createMemoryStore()): LoopDeps {
+  return {
     provider: createFakeProvider(turns),
     store,
     permission: allowAll,
     tools,
     cwd: process.cwd(),
+    files: createFileState(),
   }
+}
+
+async function drive(turns: ProviderEvent[][], tools: Tool[], signal: AbortSignal) {
+  const store = createMemoryStore()
+  const deps = makeDeps(turns, tools, store)
   const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
   const events: EngineEvent[] = []
   const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "go" }] }]
@@ -77,6 +84,38 @@ function everyToolUseIsPaired(messages: Message[]) {
   const result_ids = new Set(messages.flatMap((m) => m.content.filter(isToolResult)).map((b) => b.tool_use_id))
   return use_ids.every((id) => result_ids.has(id)) && use_ids.length === result_ids.size
 }
+
+test("concurrency-safe tools in one turn run in parallel", async () => {
+  // Each probe only resolves once both have started, so the turn completes only
+  // if they ran concurrently; sequential execution would leave the first waiting.
+  let started = 0
+  const bothStarted = Promise.withResolvers<void>()
+  const probe = defineTool({
+    name: "probe",
+    description: "probe",
+    input: z.object({}),
+    read_only: true,
+    concurrency_safe: true,
+    async run() {
+      started += 1
+      if (started === 2) bothStarted.resolve()
+      const paired = await Promise.race([bothStarted.promise.then(() => true), Bun.sleep(1000).then(() => false)])
+      return { output: paired ? "parallel" : "alone", is_error: !paired }
+    },
+  })
+  const turns: ProviderEvent[][] = [
+    [
+      { type: "tool_call", id: "a", name: "probe", input: {} },
+      { type: "tool_call", id: "b", name: "probe", input: {} },
+      { type: "done", stop_reason: "tool_use" },
+    ],
+    [{ type: "text", text: "ok" }, { type: "done", stop_reason: "end_turn" }],
+  ]
+  const { stored } = await drive(turns, [probe], new AbortController().signal)
+
+  const outputs = stored.flatMap((message) => message.content).filter(isToolResult).map((block) => block.output)
+  expect(outputs).toEqual(["parallel", "parallel"])
+})
 
 test("a tool call runs and its result is paired and persisted", async () => {
   const turns: ProviderEvent[][] = [
@@ -115,7 +154,7 @@ test("context_exceeded compacts once and retries to completion", async () => {
     { role: "user", content: [{ type: "text", text: "old" }] },
   ]
   const store = createMemoryStore()
-  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd(), files: createFileState() }
   const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
 
   const generator = run({ session_id, messages, deps, signal: new AbortController().signal })
@@ -137,7 +176,7 @@ test("context_exceeded twice fails cleanly without throwing", async () => {
   ]
   const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "old" }] }]
   const store = createMemoryStore()
-  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: allowAll, tools: [echoTool], cwd: process.cwd(), files: createFileState() }
   const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
 
   const generator = run({ session_id, messages, deps, signal: new AbortController().signal })
@@ -158,7 +197,7 @@ test("a denied tool still produces a paired error result", async () => {
     [{ type: "text", text: "ok" }, { type: "done", stop_reason: "end_turn" }],
   ]
   const store = createMemoryStore()
-  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: denyAll, tools: [echoTool], cwd: process.cwd() }
+  const deps: LoopDeps = { provider: createFakeProvider(turns), store, permission: denyAll, tools: [echoTool], cwd: process.cwd(), files: createFileState() }
   const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
 
   const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal })
@@ -179,7 +218,7 @@ test("max_turns caps a tool-calling loop that never ends", async () => {
     { type: "done", stop_reason: "tool_use" } as ProviderEvent,
   ])
   const store = createMemoryStore()
-  const deps: LoopDeps = { provider: createFakeProvider(looping), store, permission: allowAll, tools: [echoTool], cwd: process.cwd() }
+  const deps: LoopDeps = { provider: createFakeProvider(looping), store, permission: allowAll, tools: [echoTool], cwd: process.cwd(), files: createFileState() }
   const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
 
   const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal, max_turns: 3 })

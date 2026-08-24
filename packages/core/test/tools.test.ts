@@ -1,0 +1,107 @@
+// File and search tools: path confinement, read-before-write, staleness, and
+// the glob/grep behaviors, exercised against real files in a temp directory.
+
+import { test, expect } from "bun:test"
+import { mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { confine } from "../src/paths"
+import { createFileState } from "../src/file-state"
+import { edit, read, write } from "../src/tools/files"
+import { glob, grep } from "../src/tools/search"
+
+// A canonical temp root, so confine's realpath matches join() in assertions.
+function tempRoot() {
+  return realpathSync(mkdtempSync(join(tmpdir(), "adcode-")))
+}
+
+function ctx(cwd: string) {
+  return { signal: new AbortController().signal, cwd, files: createFileState() }
+}
+
+test("confine allows paths inside the root and rejects escapes", () => {
+  const root = tempRoot()
+  expect(confine(root, "a.txt")).toBe(join(root, "a.txt"))
+  expect(confine(root, "sub/a.txt")).toBe(join(root, "sub/a.txt"))
+  expect(confine(root, "../outside")).toBeUndefined()
+  expect(confine(root, "/etc/passwd")).toBeUndefined()
+})
+
+test("read unlocks edit, and edit replaces the string", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "hello world")
+  const c = ctx(root)
+
+  expect((await read.run({ path: "f.txt" }, c)).is_error).toBe(false)
+  const result = await edit.run({ path: "f.txt", old_string: "world", new_string: "there" }, c)
+
+  expect(result.is_error).toBe(false)
+  expect(await Bun.file(join(root, "f.txt")).text()).toBe("hello there")
+})
+
+test("edit without a prior read is rejected", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "hello")
+  const result = await edit.run({ path: "f.txt", old_string: "hello", new_string: "hi" }, ctx(root))
+  expect(result.is_error).toBe(true)
+  expect(result.output).toContain("read")
+})
+
+test("edit is rejected when the file changed since it was read", async () => {
+  const root = tempRoot()
+  const path = join(root, "f.txt")
+  writeFileSync(path, "hello")
+  const c = ctx(root)
+  await read.run({ path: "f.txt" }, c)
+
+  // Simulate an external change after the read.
+  const future = new Date(Date.now() + 10_000)
+  writeFileSync(path, "hello changed")
+  utimesSync(path, future, future)
+
+  const result = await edit.run({ path: "f.txt", old_string: "hello", new_string: "hi" }, c)
+  expect(result.is_error).toBe(true)
+  expect(result.output).toContain("changed")
+})
+
+test("edit fails when the string is not unique without replace_all", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "a a a")
+  const c = ctx(root)
+  await read.run({ path: "f.txt" }, c)
+
+  expect((await edit.run({ path: "f.txt", old_string: "a", new_string: "b" }, c)).is_error).toBe(true)
+  const all = await edit.run({ path: "f.txt", old_string: "a", new_string: "b", replace_all: true }, c)
+  expect(all.is_error).toBe(false)
+  expect(await Bun.file(join(root, "f.txt")).text()).toBe("b b b")
+})
+
+test("file tools reject paths outside the root", async () => {
+  const result = await read.run({ path: "../../../etc/passwd" }, ctx(tempRoot()))
+  expect(result.is_error).toBe(true)
+  expect(result.output).toContain("outside")
+})
+
+test("write creates a new file, and overwriting without a read is rejected", async () => {
+  const root = tempRoot()
+  const created = await write.run({ path: "new.txt", content: "hi" }, ctx(root))
+  expect(created.is_error).toBe(false)
+  expect(await Bun.file(join(root, "new.txt")).text()).toBe("hi")
+
+  // A fresh context has not read the now-existing file, so overwriting is blocked.
+  const overwrite = await write.run({ path: "new.txt", content: "bye" }, ctx(root))
+  expect(overwrite.is_error).toBe(true)
+  expect(overwrite.output).toContain("read")
+})
+
+test("glob finds file names and grep finds file contents", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "a.ts"), "const x = 1\nconst y = 2")
+  writeFileSync(join(root, "b.ts"), "const z = 3")
+
+  const globbed = await glob.run({ pattern: "*.ts" }, ctx(root))
+  expect(globbed.output.split("\n").sort()).toEqual(["a.ts", "b.ts"])
+
+  const grepped = await grep.run({ pattern: "const y" }, ctx(root))
+  expect(grepped.output).toContain("a.ts:2:")
+})

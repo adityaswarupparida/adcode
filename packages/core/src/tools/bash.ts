@@ -1,34 +1,26 @@
-// The bash tool. Runs a command in a dedicated working directory, bounded by a
-// timeout and an output cap.
+// The bash tool. Runs a command in the working directory, bounded by a timeout
+// and an output cap.
 
-import type { Tool } from "../tool"
+import { z } from "zod"
+import { defineTool } from "../tool"
 
 const TIMEOUT_MS = 120_000
 const MAX_OUTPUT_CHARS = 30_000
 
-export const bash: Tool = {
+export const bash = defineTool({
   name: "bash",
   description: "Run a bash command in the working directory and return its combined output.",
+  input: z.object({ command: z.string().min(1) }),
   read_only: false,
   concurrency_safe: false,
-  input_schema: {
-    type: "object",
-    properties: { command: { type: "string", description: "The bash command to run." } },
-    required: ["command"],
-  },
   async run(input, ctx) {
-    const command = typeof input.command === "string" ? input.command : ""
-    if (!command) return { output: "no command provided", is_error: true }
-
     // Abort on either the caller's interrupt or the timeout, whichever fires first.
     const timeout = AbortSignal.timeout(TIMEOUT_MS)
-    const signal = AbortSignal.any([ctx.signal, timeout])
-
-    const proc = Bun.spawn(["bash", "-c", command], {
+    const proc = Bun.spawn(["bash", "-c", input.command], {
       cwd: ctx.cwd,
       stdout: "pipe",
       stderr: "pipe",
-      signal,
+      signal: AbortSignal.any([ctx.signal, timeout]),
     })
 
     const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
@@ -40,4 +32,4 @@ export const bash: Tool = {
     const output = combined.length > MAX_OUTPUT_CHARS ? `${combined.slice(0, MAX_OUTPUT_CHARS)}\n…[truncated]` : combined
     return { output: output || `(no output, exit ${code})`, is_error: code !== 0 }
   },
-}
+})

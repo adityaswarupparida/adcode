@@ -4,7 +4,8 @@ import type { EngineEvent, TurnResult, Message, ToolResultBlock, ToolUseBlock } 
 import { isToolUse } from "@adcode/protocol"
 import type { ModelProvider } from "./provider"
 import type { PermissionEngine } from "./permission"
-import { findTool, toSchema, type Tool } from "./tool"
+import { findTool, toSchema, type Tool, type ToolContext } from "./tool"
+import type { FileState } from "./file-state"
 import type { SessionStore } from "./store"
 
 export type LoopDeps = {
@@ -13,7 +14,10 @@ export type LoopDeps = {
   permission: PermissionEngine
   tools: Tool[]
   cwd: string
+  files: FileState
 }
+
+const MAX_TOOL_CONCURRENCY = 10
 
 export type RunParams = {
   session_id: string
@@ -81,13 +85,20 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     const tool_uses = assistant.content.filter(isToolUse)
     if (tool_uses.length === 0) return yield* end(deps, params.session_id, { reason: "completed" })
 
-    // Execute tools. Every tool_use produces exactly one result regardless of
-    // deny / throw / abort, so the pairing invariant holds on every path.
+    // Execute tools. Consecutive concurrency-safe tools run in parallel; the
+    // rest run one at a time. Every tool_use produces exactly one result
+    // regardless of deny / throw / abort, so the pairing invariant always holds.
     const results: ToolResultBlock[] = []
-    for (const tool_use of tool_uses) {
-      const result = yield* resolveToolUse(deps, tool_use, signal)
-      results.push(result)
-      yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error }
+    for (const batch of partition(tool_uses, deps.tools)) {
+      const resolved =
+        batch.length > 1
+          ? await mapConcurrent(batch, MAX_TOOL_CONCURRENCY, (tool_use) => resolveToolUse(deps, tool_use, signal))
+          : [await resolveToolUse(deps, batch[0]!, signal)]
+      for (const item of resolved) {
+        for (const event of item.events) yield event
+        results.push(item.result)
+        yield { type: "tool_result", tool_use_id: item.result.tool_use_id, output: item.result.output, is_error: item.result.is_error }
+      }
     }
 
     const tool_message: Message = { role: "user", content: results }
@@ -133,27 +144,62 @@ async function* streamAssistant(deps: LoopDeps, messages: Message[], signal: Abo
   return { content, error: undefined as string | undefined, message: undefined as string | undefined }
 }
 
-// Run one tool call through the permission gate and its own error boundary.
-async function* resolveToolUse(deps: LoopDeps, tool_use: ToolUseBlock, signal: AbortSignal) {
-  if (signal.aborted) return errorResult(tool_use, "interrupted before execution")
+type ResolvedTool = { events: EngineEvent[]; result: ToolResultBlock }
+
+// Run one tool call through the permission gate and its own error boundary,
+// collecting its events so a parallel batch can emit them in order.
+async function resolveToolUse(deps: LoopDeps, tool_use: ToolUseBlock, signal: AbortSignal): Promise<ResolvedTool> {
+  if (signal.aborted) return { events: [], result: errorResult(tool_use, "interrupted before execution") }
 
   const tool = findTool(deps.tools, tool_use.name)
-  if (!tool) return errorResult(tool_use, `no such tool: ${tool_use.name}`)
+  if (!tool) return { events: [], result: errorResult(tool_use, `no such tool: ${tool_use.name}`) }
 
   const decision = await deps.permission.check(tool, tool_use.input)
   if (decision.verdict === "deny") {
-    yield { type: "permission", tool: tool.name, verdict: "deny", reason: decision.reason } as EngineEvent
-    return errorResult(tool_use, `permission denied: ${decision.reason}`)
+    return {
+      events: [{ type: "permission", tool: tool.name, verdict: "deny", reason: decision.reason }],
+      result: errorResult(tool_use, `permission denied: ${decision.reason}`),
+    }
   }
-  yield { type: "permission", tool: tool.name, verdict: "allow" } as EngineEvent
 
-  const result = await runToolSafely(tool, tool_use.input, { signal, cwd: deps.cwd })
-  return { type: "tool_result" as const, tool_use_id: tool_use.id, output: result.output, is_error: result.is_error }
+  const result = await runToolSafely(tool, tool_use.input, { signal, cwd: deps.cwd, files: deps.files })
+  return {
+    events: [{ type: "permission", tool: tool.name, verdict: "allow" }],
+    result: { type: "tool_result", tool_use_id: tool_use.id, output: result.output, is_error: result.is_error },
+  }
+}
+
+// Group tool calls into runs of consecutive concurrency-safe tools; anything
+// else (unsafe, or an unknown tool) is a run of one. Fail-closed: a tool that
+// can't be found is treated as unsafe.
+function partition(tool_uses: ToolUseBlock[], tools: Tool[]): ToolUseBlock[][] {
+  const safe = (tool_use: ToolUseBlock) => findTool(tools, tool_use.name)?.concurrency_safe ?? false
+  const batches: ToolUseBlock[][] = []
+  for (const tool_use of tool_uses) {
+    const last = batches.at(-1)
+    if (safe(tool_use) && last && safe(last[0]!)) last.push(tool_use)
+    else batches.push([tool_use])
+  }
+  return batches
+}
+
+// Run up to `limit` tasks at once, preserving input order in the results.
+async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
 }
 
 // The one place a throw is expected: a tool's side effects. Convert it to an
 // is_error result so it never escapes the loop.
-async function runToolSafely(tool: Tool, input: Record<string, unknown>, ctx: { signal: AbortSignal; cwd: string }) {
+async function runToolSafely(tool: Tool, input: Record<string, unknown>, ctx: ToolContext) {
   try {
     return await tool.run(input, ctx)
   } catch (error) {

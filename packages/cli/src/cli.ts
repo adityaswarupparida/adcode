@@ -4,7 +4,20 @@
 // engine.
 
 import { createInterface } from "node:readline/promises"
-import { run, createPermissionEngine, defaultPolicy, createOllamaProvider, createMemoryStore, bash } from "@adcode/core"
+import {
+  run,
+  createPermissionEngine,
+  defaultPolicy,
+  createOllamaProvider,
+  createMemoryStore,
+  createFileState,
+  bash,
+  read,
+  write,
+  edit,
+  glob,
+  grep,
+} from "@adcode/core"
 import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
@@ -22,8 +35,9 @@ async function main() {
       const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
       return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
     }),
-    tools: [bash],
+    tools: [bash, read, write, edit, glob, grep],
     cwd,
+    files: createFileState(),
   }
 
   const session_id = await deps.store.create_session({ title: "cli", cwd })
