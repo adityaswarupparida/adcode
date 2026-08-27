@@ -8,7 +8,7 @@
 
 import type { Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
-import type { ModelProvider, ProviderErrorKind, ProviderEvent, ProviderRequest } from "../provider"
+import type { ModelProvider, ProviderEvent, ProviderRequest } from "../provider"
 
 export type OllamaConfig = {
   model: string
@@ -42,7 +42,7 @@ export function createOllamaProvider(config: OllamaConfig): ModelProvider {
         return
       }
       if (!response.ok || !response.body) {
-        yield { type: "error", kind: errorKindFromStatus(response.status), message: `ollama ${response.status}` }
+        yield { type: "error", kind: "unknown", message: await describeError(response) }
         return
       }
 
@@ -137,7 +137,22 @@ function connectionError(error: Error): ProviderEvent {
   return { type: "error", kind: "connection", message: `cannot reach ollama: ${error.message}` }
 }
 
-function errorKindFromStatus(status: number): ProviderErrorKind {
-  if (status === 404) return "connection"
-  return "unknown"
+// Surface Ollama's own error text (e.g. "model 'x' not found, try pulling it")
+// instead of a bare status code.
+async function describeError(response: Response): Promise<string> {
+  const body = await response.text().catch(() => "")
+  const detail = ollamaErrorDetail(body)
+  return detail ? `${response.status}: ${detail}` : `ollama ${response.status}`
+}
+
+function ollamaErrorDetail(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    if (parsed && typeof parsed === "object" && "error" in parsed && typeof parsed.error === "string") {
+      return parsed.error
+    }
+  } catch {
+    // body wasn't JSON; fall through
+  }
+  return undefined
 }
