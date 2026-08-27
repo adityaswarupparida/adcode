@@ -1,6 +1,5 @@
-// The model registry: a config that maps a name to a provider and its settings,
-// so a model is chosen by config rather than hard-coded. The config comes from a
-// file, so it is validated at the boundary.
+// The model registry: maps a name to a provider and its settings. The config
+// comes from a file, so it is validated at the boundary.
 
 import { z } from "zod"
 import { createOllamaProvider } from "./providers/ollama"

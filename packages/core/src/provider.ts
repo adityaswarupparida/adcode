@@ -16,13 +16,19 @@ export type ProviderRequest = {
   tools: ToolSchema[]
 }
 
+export type PreflightResult = { ok: true } | { ok: false; message: string }
+
 /**
  * A model backend, normalized to one event stream so the loop stays
  * backend-agnostic. Parsing a backend's tool calls — including a model that
  * emits a call as plain text — belongs in the adapter, not the loop.
+ *
+ * `preflight` is an optional startup check: a provider that can tell whether its
+ * model is usable reports it here, so a bad model fails before the first turn.
  */
 export type ModelProvider = {
   name: string
   supports_tools: boolean
   stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>
+  preflight?(): Promise<PreflightResult>
 }

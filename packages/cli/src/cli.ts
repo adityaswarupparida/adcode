@@ -30,22 +30,55 @@ import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
 const red = (text: string) => `\x1b[31m${text}\x1b[0m`
+const cyan = (text: string) => `\x1b[36m${text}\x1b[0m`
+
+// A "thinking…" spinner for the gaps where the engine is busy but nothing is
+// streaming yet. A no-op off a TTY so it never garbles piped output.
+function createSpinner() {
+  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+  let timer: ReturnType<typeof setInterval> | undefined
+  let frame = 0
+  return {
+    start() {
+      if (timer || !process.stdout.isTTY) return
+      timer = setInterval(() => {
+        process.stdout.write(`\r\x1b[2K${cyan(frames[frame++ % frames.length] ?? "")} ${dim("thinking…")}`)
+      }, 80)
+    },
+    stop() {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+      process.stdout.write("\r\x1b[2K")
+    },
+  }
+}
 
 async function main() {
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   const cwd = process.cwd()
   const store = createSqliteStore(join(homedir(), ".adcode", "sessions.db"))
+  const spinner = createSpinner()
 
   const config = await loadModelsConfig()
   const model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
-  // A configured model uses its full settings; any other name is an ad-hoc
-  // Ollama model, so any pulled model works without a config entry.
+  // A configured model uses its settings; any other name is an ad-hoc Ollama model.
   const provider = config.models[model] ? resolveProvider(config, model) : createOllamaProvider({ model })
+
+  // Catch a missing model or a down server at the door, not on the first turn.
+  const preflight = await provider.preflight?.()
+  if (preflight && !preflight.ok) {
+    console.log(red(preflight.message))
+    rl.close()
+    store.close()
+    return
+  }
 
   const deps = {
     provider,
     store,
     permission: createPermissionEngine(defaultPolicy, async (tool, input) => {
+      spinner.stop()
       const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
       return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
     }),
@@ -62,9 +95,9 @@ async function main() {
   if (resumed) console.log(dim(`resumed "${resumed.title}" (${messages.length} messages)`))
 
   while (true) {
-    const input = await rl.question("› ")
+    const input = await askLine(rl)
+    if (input === null || input.trim() === "/exit") break
     if (!input.trim()) continue
-    if (input.trim() === "/exit") break
 
     // Create the session lazily so its title is the first thing the user asked.
     if (!session_id) session_id = await store.create_session({ title: input.slice(0, 60), cwd })
@@ -75,7 +108,7 @@ async function main() {
     const onInterrupt = () => controller.abort()
     rl.once("SIGINT", onInterrupt)
 
-    const result = await render(run({ session_id, messages, deps, signal: controller.signal }))
+    const result = await render(run({ session_id, messages, deps, signal: controller.signal }), spinner)
     rl.off("SIGINT", onInterrupt)
 
     // Carry forward exactly what the store recorded for the turn.
@@ -107,6 +140,16 @@ function flagValue(flag: string) {
   return index >= 0 ? process.argv[index + 1] : undefined
 }
 
+// Read one line, returning null when the input closes (EOF / Ctrl-D) so the
+// REPL exits instead of throwing on a closed readline.
+async function askLine(rl: Interface): Promise<string | null> {
+  try {
+    return await rl.question("› ")
+  } catch {
+    return null
+  }
+}
+
 async function pickSession(rl: Interface, store: SessionStore): Promise<SessionMeta | undefined> {
   const sessions = (await store.list_sessions()).slice(0, 10)
   if (sessions.length === 0) {
@@ -120,18 +163,52 @@ async function pickSession(rl: Interface, store: SessionStore): Promise<SessionM
   return sessions[choice] ?? sessions[0]
 }
 
-async function render(turn: AsyncGenerator<EngineEvent, TurnResult>) {
+type Spinner = ReturnType<typeof createSpinner>
+
+async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Spinner) {
+  // The spinner clears its whole line when it stops, so it may only run when the
+  // cursor sits on a clean line — never mid-stream, where it would erase text.
+  let line_clean = true
+  spinner.start()
   let value = await turn.next()
   while (!value.done) {
+    spinner.stop()
     const event = value.value
-    if (event.type === "text") process.stdout.write(event.text)
-    if (event.type === "tool_use") console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
-    if (event.type === "tool_result") console.log(dim(`  ↳ ${preview(event.output, event.is_error)}`))
-    if (event.type === "notice") console.log(dim(`\n· ${event.text}`))
-    if (event.type === "error") console.log(red(`\n✗ ${event.kind}: ${event.message}`))
-    if (event.type === "turn_end") process.stdout.write("\n")
+
+    switch (event.type) {
+      case "text":
+        process.stdout.write(event.text)
+        line_clean = false
+        break
+      case "tool_use":
+        console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
+        line_clean = true
+        break
+      case "tool_result":
+        console.log(dim(`  ↳ ${preview(event.output, event.is_error)}`))
+        line_clean = true
+        break
+      case "notice":
+        console.log(dim(`\n· ${event.text}`))
+        line_clean = true
+        break
+      case "error":
+        console.log(red(`\n✗ ${event.message}`))
+        line_clean = true
+        break
+      case "turn_end":
+        process.stdout.write("\n")
+        line_clean = true
+        break
+      default:
+        // message, turn_start, permission: nothing to render, cursor unchanged
+        break
+    }
+
+    if (line_clean) spinner.start()
     value = await turn.next()
   }
+  spinner.stop()
   return value.value
 }
 

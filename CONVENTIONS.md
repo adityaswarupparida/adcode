@@ -46,6 +46,9 @@ apply to both languages; the per-language references settle formatting and idiom
 6. **Present tense, plain words**, written for someone new to the file.
 7. **Keep it minimal.** One idea per comment, one line where it fits. Say only what the code can't
    say for itself. If a comment needs a paragraph, the code probably needs a smaller function.
+8. **Don't repeat what's already said.** If a nearby doc comment or the code itself already states
+   it, don't restate it — unless the reader needs it at that spot (a safety flag at the risky line,
+   a keep-in-sync note at both ends).
 
 ## 2. Doc comments (`/** */`) — the public surface
 

@@ -1,14 +1,10 @@
-// The Ollama adapter. Talks to a local Ollama server's native /api/chat
-// streaming endpoint and normalizes it into ProviderEvents.
-//
-// Tool-call parsing lives here, not in the loop: Ollama returns structured
-// tool_calls for models that support them, and this adapter is where any
-// provider-specific quirk (including a model that emits a call as plain text)
-// gets normalized.
+// The Ollama adapter: talks to the local /api/chat streaming endpoint and
+// normalizes it into ProviderEvents. Tool-call parsing lives here, not the loop.
 
+import { z } from "zod"
 import type { Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
-import type { ModelProvider, ProviderEvent, ProviderRequest } from "../provider"
+import type { ModelProvider, PreflightResult, ProviderEvent, ProviderRequest } from "../provider"
 
 export type OllamaConfig = {
   model: string
@@ -23,6 +19,11 @@ export function createOllamaProvider(config: OllamaConfig): ModelProvider {
   return {
     name: `ollama:${config.model}`,
     supports_tools: true,
+
+    async preflight() {
+      return checkModelPulled(host, config.model)
+    },
+
     async *stream(request, signal) {
       const response = await fetch(`${host}/api/chat`, {
         method: "POST",
@@ -131,6 +132,24 @@ function toOllamaTools(tools: ProviderRequest["tools"]) {
     type: "function",
     function: { name: tool.name, description: tool.description, parameters: tool.input_schema },
   }))
+}
+
+const TagsResponse = z.object({ models: z.array(z.object({ name: z.string() })) })
+
+// Confirm the model is pulled via Ollama's tag list. An unreachable server
+// fails; an unparseable response is allowed, letting the turn surface any error.
+async function checkModelPulled(host: string, model: string): Promise<PreflightResult> {
+  const response = await fetch(`${host}/api/tags`).catch((error) => error as Error)
+  if (response instanceof Error) return { ok: false, message: `cannot reach ollama at ${host}` }
+
+  const tags = TagsResponse.safeParse(await response.json().catch(() => undefined))
+  if (!tags.success) return { ok: true }
+
+  const names = tags.data.models.map((entry) => entry.name)
+  if (names.some((name) => name === model || name.startsWith(`${model}:`))) return { ok: true }
+
+  const pulled = [...new Set(names.map((name) => name.split(":")[0] ?? name))].join(", ")
+  return { ok: false, message: `model '${model}' not found. pulled: ${pulled || "none"}` }
 }
 
 function connectionError(error: Error): ProviderEvent {
