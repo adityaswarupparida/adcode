@@ -91,7 +91,8 @@ async function main() {
   let session_id = resumed?.id
   const messages: Message[] = resumed ? replayMessages(await store.read_events(resumed.id)) : []
 
-  console.log(dim(`adcode · ${model} · ${cwd}`))
+  const window = provider.context_size ? ` · ${Math.round(provider.context_size / 1024)}K ctx` : ""
+  console.log(dim(`adcode · ${model}${window} · ${cwd}`))
   if (resumed) console.log(dim(`resumed "${resumed.title}" (${messages.length} messages)`))
 
   while (true) {

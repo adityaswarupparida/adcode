@@ -2,7 +2,7 @@
 // comes from a file, so it is validated at the boundary.
 
 import { z } from "zod"
-import { createOllamaProvider } from "./providers/ollama"
+import { createOllamaProvider, DEFAULT_CONTEXT_SIZE } from "./providers/ollama"
 import type { ModelProvider } from "./provider"
 
 const ModelEntry = z.object({
@@ -10,6 +10,7 @@ const ModelEntry = z.object({
   model: z.string(),
   host: z.string().optional(),
   keep_alive: z.string().optional(),
+  context_size: z.number().int().positive().optional(),
 })
 
 export const ModelsConfig = z.object({
@@ -22,7 +23,7 @@ export type ModelsConfig = z.infer<typeof ModelsConfig>
 export const DEFAULT_MODELS_CONFIG: ModelsConfig = {
   default: "ornith",
   models: {
-    ornith: { provider: "ollama", model: "ornith" },
+    ornith: { provider: "ollama", model: "ornith", context_size: DEFAULT_CONTEXT_SIZE },
   },
 }
 
@@ -30,5 +31,10 @@ export const DEFAULT_MODELS_CONFIG: ModelsConfig = {
 export function resolveProvider(config: ModelsConfig, name = config.default): ModelProvider {
   const entry = config.models[name]
   if (!entry) throw new Error(`unknown model: ${name}`)
-  return createOllamaProvider({ model: entry.model, host: entry.host, keep_alive: entry.keep_alive })
+  return createOllamaProvider({
+    model: entry.model,
+    host: entry.host,
+    keep_alive: entry.keep_alive,
+    context_size: entry.context_size,
+  })
 }

@@ -29,6 +29,9 @@ export type PreflightResult = { ok: true } | { ok: false; message: string }
 export type ModelProvider = {
   name: string
   supports_tools: boolean
+  // The usable context window in tokens, when the backend has a fixed one. The
+  // engine sizes its context budget against this rather than guessing.
+  context_size?: number
   stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>
   preflight?(): Promise<PreflightResult>
 }

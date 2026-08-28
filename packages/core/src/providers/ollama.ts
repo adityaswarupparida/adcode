@@ -10,15 +10,24 @@ export type OllamaConfig = {
   model: string
   host?: string
   keep_alive?: string
+  // Ollama runs num_ctx at ~4K by default regardless of the model's trained
+  // window, so the real window is only as large as this asks.
+  context_size?: number
 }
+
+// A conservative local default — fits a small model in typical RAM. Raised per
+// model in models.json to trade RAM for headroom.
+export const DEFAULT_CONTEXT_SIZE = 32768
 
 // keep_alive keeps the model resident between turns so we don't eat a cold
 // reload each message — the local-model equivalent of a warm cache.
 export function createOllamaProvider(config: OllamaConfig): ModelProvider {
   const host = config.host ?? "http://127.0.0.1:11434"
+  const context_size = config.context_size ?? DEFAULT_CONTEXT_SIZE
   return {
     name: `ollama:${config.model}`,
     supports_tools: true,
+    context_size,
 
     async preflight() {
       return checkModelPulled(host, config.model)
@@ -34,6 +43,7 @@ export function createOllamaProvider(config: OllamaConfig): ModelProvider {
           tools: toOllamaTools(request.tools),
           stream: true,
           keep_alive: config.keep_alive ?? "5m",
+          options: { num_ctx: context_size },
         }),
         signal,
       }).catch((error) => error as Error)
