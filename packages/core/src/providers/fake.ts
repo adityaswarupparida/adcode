@@ -5,11 +5,12 @@
 
 import type { ModelProvider, ProviderEvent } from "../provider"
 
-export function createFakeProvider(turns: ProviderEvent[][]): ModelProvider {
+export function createFakeProvider(turns: ProviderEvent[][], opts: { context_size?: number } = {}): ModelProvider {
   const queue = [...turns]
   return {
     name: "fake",
     supports_tools: true,
+    context_size: opts.context_size,
     async *stream(_request, signal) {
       const events = queue.shift() ?? [{ type: "done", stop_reason: "end_turn" }]
       for (const event of events) {

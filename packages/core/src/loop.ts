@@ -7,6 +7,12 @@ import type { PermissionEngine } from "./permission"
 import { findTool, toSchema, type Tool, type ToolContext } from "./tool"
 import type { FileState } from "./file-state"
 import type { SessionStore } from "./store"
+import { computeBudget, type Budget } from "./context/budget"
+import { estimateTokens, estimateTextTokens } from "./context/tokens"
+import { compact } from "./context/compact"
+import { renderSummary, type Summary } from "./context/summary"
+import { capToolOutput, stubStaleResults } from "./context/hygiene"
+import { COMPACTION_EVENT, type CompactionPayload } from "./context/persistence"
 
 export type LoopDeps = {
   provider: ModelProvider
@@ -15,13 +21,23 @@ export type LoopDeps = {
   tools: Tool[]
   cwd: string
   files: FileState
+  // Standing instructions (AGENTS.md), prepended to every request and never
+  // compacted. Part of the fixed overhead that comes off the usable window.
+  instructions?: string
 }
 
 const MAX_TOOL_CONCURRENCY = 10
 
+// The tools and system prompt ride in every request and never compact, so their
+// tokens come off the top before the budget is drawn.
+const SYSTEM_ALLOWANCE = 1_024
+// Leave the most recent turns un-stubbed — they're the active working set.
+const STUB_KEEP_RECENT = 6
+
 export type RunParams = {
   session_id: string
   messages: Message[]
+  summary?: Summary | null
   deps: LoopDeps
   signal: AbortSignal
   max_turns?: number
@@ -29,6 +45,9 @@ export type RunParams = {
 
 type State = {
   messages: Message[]
+  summary: Summary | null
+  pinned: string
+  budget: Budget | null
   turn: number
   transition: string
   attempted_compaction: boolean
@@ -49,6 +68,9 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
   const max_turns = params.max_turns ?? DEFAULT_MAX_TURNS
   const state: State = {
     messages: params.messages,
+    summary: params.summary ?? null,
+    pinned: params.summary?.pinned ?? firstUserText(params.messages),
+    budget: budgetFor(deps),
     turn: 0,
     transition: "start",
     attempted_compaction: false,
@@ -58,15 +80,22 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     yield { type: "turn_start", turn: state.turn }
     if (state.turn >= max_turns) return yield* end(deps, params.session_id, { reason: "max_turns" })
 
-    const streamed = yield* streamAssistant(deps, state.messages, signal)
+    // Keep the working set under the trigger before spending a request on it.
+    yield* maybeCompact(deps, params.session_id, state, signal)
 
-    // Recoverable overflow: compact once and retry the same turn before failing.
+    const streamed = yield* streamAssistant(deps, state.summary, state.messages, signal)
+
+    // Recoverable overflow: force a compaction and retry once before failing.
     if (streamed.error === "context_exceeded") {
       if (state.attempted_compaction) {
-        yield { type: "error", kind: "context_exceeded", message: "context exceeded after compaction" }
+        yield {
+          type: "error",
+          kind: "context_exceeded",
+          message: "context is full even after compacting — /clear to start fresh, or --resume to continue with the summary",
+        }
         return yield* end(deps, params.session_id, { reason: "error", error: "context_exceeded" })
       }
-      state.messages = compact(state.messages)
+      yield* forceCompact(deps, params.session_id, state, signal)
       state.attempted_compaction = true
       state.transition = "context_compacted"
       yield { type: "notice", text: "context exceeded — compacted and retrying" }
@@ -88,6 +117,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     // Execute tools. Consecutive concurrency-safe tools run in parallel; the
     // rest run one at a time. Every tool_use produces exactly one result
     // regardless of deny / throw / abort, so the pairing invariant always holds.
+    const cap = state.budget?.max_tool_output
     const results: ToolResultBlock[] = []
     for (const batch of partition(tool_uses, deps.tools)) {
       const resolved =
@@ -96,8 +126,10 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
           : [await resolveToolUse(deps, batch[0]!, signal)]
       for (const item of resolved) {
         for (const event of item.events) yield event
-        results.push(item.result)
-        yield { type: "tool_result", tool_use_id: item.result.tool_use_id, output: item.result.output, is_error: item.result.is_error }
+        // Cap oversized output at ingestion so one big result can't blow the budget.
+        const result = cap ? { ...item.result, output: capToolOutput(item.result.output, cap) } : item.result
+        results.push(result)
+        yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error }
       }
     }
 
@@ -112,10 +144,70 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
   }
 }
 
+// The usable window is the model's context minus the fixed overhead that rides in
+// every request (tool schemas, the system allowance, and standing instructions).
+// Null when the provider reports no fixed window, which turns compaction off.
+export function computeContextBudget(
+  context_size: number | undefined,
+  tools: Tool[],
+  instructions = "",
+): Budget | null {
+  if (!context_size) return null
+  const overhead =
+    estimateTextTokens(JSON.stringify(tools.map(toSchema))) + estimateTextTokens(instructions) + SYSTEM_ALLOWANCE
+  return computeBudget(Math.max(context_size - overhead, 1_024))
+}
+
+function budgetFor(deps: LoopDeps): Budget | null {
+  return computeContextBudget(deps.provider.context_size, deps.tools, deps.instructions ?? "")
+}
+
+// Shed stale tool bodies, then compact if the working context has grown past the
+// trigger. A no-op without a budget or when nothing is old enough to fold.
+async function* maybeCompact(deps: LoopDeps, session_id: string, state: State, signal: AbortSignal) {
+  if (!state.budget) return
+  state.messages = stubStaleResults(state.messages, STUB_KEEP_RECENT)
+  if (contextTokens(state.summary, state.messages) < state.budget.trigger) return
+  yield* runCompaction(deps, session_id, state, state.budget, signal)
+}
+
+// Compact regardless of the trigger — the last resort after a request overflowed.
+async function* forceCompact(deps: LoopDeps, session_id: string, state: State, signal: AbortSignal) {
+  const budget = state.budget ?? computeBudget(estimateTokens(state.messages))
+  yield* runCompaction(deps, session_id, state, budget, signal)
+}
+
+async function* runCompaction(deps: LoopDeps, session_id: string, state: State, budget: Budget, signal: AbortSignal) {
+  const result = await compact(deps.provider, state.summary, state.messages, budget, state.pinned, signal)
+  if (!result) return
+  state.summary = result.summary
+  state.messages = result.messages
+  const payload: CompactionPayload = { summary: result.summary, kept: result.messages }
+  await deps.store.append_event(session_id, COMPACTION_EVENT, payload)
+  yield { type: "notice", text: "compacted context" } as EngineEvent
+}
+
+function contextTokens(summary: Summary | null, messages: Message[]): number {
+  return estimateTokens(summary ? [renderSummary(summary), ...messages] : messages)
+}
+
+function firstUserText(messages: Message[]): string {
+  for (const message of messages) {
+    if (message.role !== "user") continue
+    const text = message.content.find((block) => block.type === "text")
+    if (text && text.type === "text") return text.text
+  }
+  return ""
+}
+
 // Consume the provider stream into accumulated content, surfacing the first
-// recoverable error rather than throwing it up the loop.
-async function* streamAssistant(deps: LoopDeps, messages: Message[], signal: AbortSignal) {
-  const request = { messages, tools: deps.tools.map(toSchema) }
+// recoverable error rather than throwing it up the loop. The summary, when one
+// exists, leads the request as the compacted stand-in for older turns.
+async function* streamAssistant(deps: LoopDeps, summary: Summary | null, messages: Message[], signal: AbortSignal) {
+  const prefix: Message[] = []
+  if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
+  if (summary) prefix.push(renderSummary(summary))
+  const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }
   const text_parts: string[] = []
   const tool_uses: ToolUseBlock[] = []
 
@@ -210,15 +302,6 @@ async function runToolSafely(tool: Tool, input: Record<string, unknown>, ctx: To
 
 function errorResult(tool_use: ToolUseBlock, message: string): ToolResultBlock {
   return { type: "tool_result", tool_use_id: tool_use.id, output: message, is_error: true }
-}
-
-// Frees context by dropping the oldest non-system message. This loses that
-// message's information rather than summarizing it, so it is a last resort
-// before a request that would otherwise fail on length.
-function compact(messages: Message[]): Message[] {
-  const dropIndex = messages.findIndex((message) => message.role !== "system")
-  if (dropIndex === -1) return messages
-  return messages.filter((_, index) => index !== dropIndex)
 }
 
 async function* commit(deps: LoopDeps, session_id: string, message: Message) {

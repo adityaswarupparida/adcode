@@ -16,7 +16,10 @@ import {
   DEFAULT_MODELS_CONFIG,
   createSqliteStore,
   createFileState,
-  replayMessages,
+  replayContext,
+  compact,
+  computeContextBudget,
+  COMPACTION_EVENT,
   bash,
   read,
   write,
@@ -25,7 +28,9 @@ import {
   grep,
   type SessionMeta,
   type SessionStore,
+  type LoopDeps,
 } from "@adcode/core"
+import type { Summary } from "@adcode/core"
 import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
@@ -74,6 +79,8 @@ async function main() {
     return
   }
 
+  const instructions = await loadInstructions(cwd)
+
   const deps = {
     provider,
     store,
@@ -85,11 +92,14 @@ async function main() {
     tools: [bash, read, write, edit, glob, grep],
     cwd,
     files: createFileState(),
+    instructions,
   }
 
   const resumed = process.argv.includes("--resume") ? await pickSession(rl, store) : undefined
   let session_id = resumed?.id
-  const messages: Message[] = resumed ? replayMessages(await store.read_events(resumed.id)) : []
+  const restored = resumed ? replayContext(await store.read_events(resumed.id)) : { summary: null, messages: [] }
+  let messages: Message[] = restored.messages
+  let summary: Summary | null = restored.summary
 
   const window = provider.context_size ? ` · ${Math.round(provider.context_size / 1024)}K ctx` : ""
   console.log(dim(`adcode · ${model}${window} · ${cwd}`))
@@ -97,30 +107,104 @@ async function main() {
 
   while (true) {
     const input = await askLine(rl)
-    if (input === null || input.trim() === "/exit") break
-    if (!input.trim()) continue
+    if (input === null) break
+    const trimmed = input.trim()
+    if (trimmed === "/exit") break
+    if (!trimmed) continue
+
+    if (trimmed === "/clear") {
+      session_id = undefined
+      messages = []
+      summary = null
+      console.log(dim("context cleared — a new session starts on your next message"))
+      continue
+    }
+
+    if (trimmed === "/compact") {
+      ;({ messages, summary } = await runCompact(deps, session_id, messages, summary, spinner))
+      continue
+    }
 
     // Create the session lazily so its title is the first thing the user asked.
     if (!session_id) session_id = await store.create_session({ title: input.slice(0, 60), cwd })
-    messages.push({ role: "user", content: [{ type: "text", text: input }] })
+    // Persist the user turn so replay (and any compaction during it) sees it.
+    const user_message: Message = { role: "user", content: [{ type: "text", text: input }] }
+    await store.append_event(session_id, "message", user_message)
+    messages.push(user_message)
 
     // Ctrl-C aborts the in-flight turn, not the process.
     const controller = new AbortController()
     const onInterrupt = () => controller.abort()
     rl.once("SIGINT", onInterrupt)
 
-    const result = await render(run({ session_id, messages, deps, signal: controller.signal }), spinner)
+    const result = await render(run({ session_id, messages, summary, deps, signal: controller.signal }), spinner)
     rl.off("SIGINT", onInterrupt)
 
-    // Carry forward exactly what the store recorded for the turn.
-    messages.length = 0
-    messages.push(...replayMessages(await store.read_events(session_id)))
+    // Carry forward exactly what the store recorded for the turn, including any
+    // compaction boundary written during it.
+    const next = replayContext(await store.read_events(session_id))
+    messages = next.messages
+    summary = next.summary
 
     if (result.reason === "aborted") console.log(dim("\n[interrupted]"))
   }
 
   rl.close()
   store.close()
+}
+
+// Load AGENTS.md standing instructions from the working directory. They ride in
+// every request and never compact, so warn when they take a large bite of the
+// window (~4K tokens ≈ 16K chars).
+async function loadInstructions(cwd: string): Promise<string | undefined> {
+  const file = Bun.file(join(cwd, "AGENTS.md"))
+  if (!(await file.exists())) return undefined
+  const text = (await file.text()).trim()
+  if (!text) return undefined
+  if (text.length > 16_384) {
+    console.log(dim(`note: AGENTS.md is ~${Math.round(text.length / 4096)}K tokens and stays in context every turn`))
+  }
+  return text
+}
+
+// Force a compaction on demand (/compact): fold the history into the summary and
+// record the boundary, so the next turn starts from a small floor.
+async function runCompact(
+  deps: LoopDeps,
+  session_id: string | undefined,
+  messages: Message[],
+  summary: Summary | null,
+  spinner: Spinner,
+): Promise<{ messages: Message[]; summary: Summary | null }> {
+  if (!session_id) {
+    console.log(dim("nothing to compact yet"))
+    return { messages, summary }
+  }
+  const budget = computeContextBudget(deps.provider.context_size, deps.tools, deps.instructions)
+  if (!budget) {
+    console.log(dim("compaction is unavailable for this provider"))
+    return { messages, summary }
+  }
+  const pinned = summary?.pinned ?? firstUserText(messages)
+  spinner.start()
+  const result = await compact(deps.provider, summary, messages, budget, pinned, new AbortController().signal)
+  spinner.stop()
+  if (!result) {
+    console.log(dim("not enough history to compact"))
+    return { messages, summary }
+  }
+  await deps.store.append_event(session_id, COMPACTION_EVENT, { summary: result.summary, kept: result.messages })
+  console.log(dim("compacted context"))
+  return { messages: result.messages, summary: result.summary }
+}
+
+function firstUserText(messages: Message[]): string {
+  for (const message of messages) {
+    if (message.role !== "user") continue
+    const block = message.content.find((item) => item.type === "text")
+    if (block && block.type === "text") return block.text
+  }
+  return ""
 }
 
 // Load the model registry from ~/.adcode/models.json, falling back to the
