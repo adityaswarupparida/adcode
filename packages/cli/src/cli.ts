@@ -18,7 +18,7 @@ import {
   createFileState,
   replayContext,
   compact,
-  computeContextBudget,
+  contextBudget,
   COMPACTION_EVENT,
   bash,
   read,
@@ -180,7 +180,7 @@ async function runCompact(
     console.log(dim("nothing to compact yet"))
     return { messages, summary }
   }
-  const budget = computeContextBudget(deps.provider.context_size, deps.tools, deps.instructions)
+  const budget = contextBudget(deps)
   if (!budget) {
     console.log(dim("compaction is unavailable for this provider"))
     return { messages, summary }

@@ -13,6 +13,7 @@ import { compact } from "./context/compact"
 import { renderSummary, type Summary } from "./context/summary"
 import { capToolOutput, stubStaleResults } from "./context/hygiene"
 import { COMPACTION_EVENT, type CompactionPayload } from "./context/persistence"
+import { SYSTEM_PROMPT } from "./system-prompt"
 
 export type LoopDeps = {
   provider: ModelProvider
@@ -24,13 +25,15 @@ export type LoopDeps = {
   // Standing instructions (AGENTS.md), prepended to every request and never
   // compacted. Part of the fixed overhead that comes off the usable window.
   instructions?: string
+  // Overrides the built-in agent system prompt; defaults to SYSTEM_PROMPT.
+  system_prompt?: string
 }
 
 const MAX_TOOL_CONCURRENCY = 10
 
-// The tools and system prompt ride in every request and never compact, so their
-// tokens come off the top before the budget is drawn.
-const SYSTEM_ALLOWANCE = 1_024
+// A small allowance for message-role framing and estimate slack, on top of the
+// counted system prompt, instructions, and tool schemas.
+const SYSTEM_ALLOWANCE = 512
 // Leave the most recent turns un-stubbed — they're the active working set.
 const STUB_KEEP_RECENT = 6
 
@@ -70,7 +73,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     messages: params.messages,
     summary: params.summary ?? null,
     pinned: params.summary?.pinned ?? firstUserText(params.messages),
-    budget: budgetFor(deps),
+    budget: contextBudget(deps),
     turn: 0,
     transition: "start",
     attempted_compaction: false,
@@ -145,21 +148,27 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
 }
 
 // The usable window is the model's context minus the fixed overhead that rides in
-// every request (tool schemas, the system allowance, and standing instructions).
-// Null when the provider reports no fixed window, which turns compaction off.
+// every request: the tool schemas plus all the standing text (`fixed_text` —
+// system prompt + instructions). Null when the provider reports no fixed window,
+// which turns compaction off.
 export function computeContextBudget(
   context_size: number | undefined,
   tools: Tool[],
-  instructions = "",
+  fixed_text = "",
 ): Budget | null {
   if (!context_size) return null
   const overhead =
-    estimateTextTokens(JSON.stringify(tools.map(toSchema))) + estimateTextTokens(instructions) + SYSTEM_ALLOWANCE
+    estimateTextTokens(JSON.stringify(tools.map(toSchema))) + estimateTextTokens(fixed_text) + SYSTEM_ALLOWANCE
   return computeBudget(Math.max(context_size - overhead, 1_024))
 }
 
-function budgetFor(deps: LoopDeps): Budget | null {
-  return computeContextBudget(deps.provider.context_size, deps.tools, deps.instructions ?? "")
+// The budget for a set of deps, counting the system prompt and instructions the
+// loop actually sends. Shared by the loop and the CLI's manual /compact.
+export function contextBudget(
+  deps: Pick<LoopDeps, "provider" | "tools" | "instructions" | "system_prompt">,
+): Budget | null {
+  const fixed_text = (deps.system_prompt ?? SYSTEM_PROMPT) + (deps.instructions ?? "")
+  return computeContextBudget(deps.provider.context_size, deps.tools, fixed_text)
 }
 
 // Shed stale tool bodies, then compact if the working context has grown past the
@@ -204,7 +213,7 @@ function firstUserText(messages: Message[]): string {
 // recoverable error rather than throwing it up the loop. The summary, when one
 // exists, leads the request as the compacted stand-in for older turns.
 async function* streamAssistant(deps: LoopDeps, summary: Summary | null, messages: Message[], signal: AbortSignal) {
-  const prefix: Message[] = []
+  const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: deps.system_prompt ?? SYSTEM_PROMPT }] }]
   if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
   if (summary) prefix.push(renderSummary(summary))
   const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }

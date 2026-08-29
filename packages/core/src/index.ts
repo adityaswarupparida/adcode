@@ -1,5 +1,6 @@
 export * from "./loop"
 export * from "./provider"
+export * from "./system-prompt"
 export * from "./context/budget"
 export * from "./context/tokens"
 export * from "./context/summary"

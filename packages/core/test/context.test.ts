@@ -160,7 +160,7 @@ test("standing instructions come off the usable window", () => {
   expect(withInstructions!.trigger).toBeLessThan(without!.trigger)
 })
 
-test("run prepends standing instructions to the request as a system message", async () => {
+test("run leads with the system prompt, then standing instructions", async () => {
   let captured: Message[] = []
   const provider: ModelProvider = {
     name: "capture",
@@ -187,6 +187,9 @@ test("run prepends standing instructions to the request as a system message", as
   const generator = run({ session_id, messages: [text("user", "hi")], deps, signal: new AbortController().signal })
   for (let step = await generator.next(); !step.done; step = await generator.next());
 
-  expect(captured[0]?.role).toBe("system")
-  expect((captured[0]?.content[0] as { text: string }).text).toContain("ALWAYS run tests")
+  const systemText = captured
+    .filter((message) => message.role === "system")
+    .map((message) => (message.content[0] as { text: string }).text)
+  expect(systemText[0]).toContain("You are adcode")
+  expect(systemText.some((body) => body.includes("ALWAYS run tests"))).toBe(true)
 })
