@@ -213,7 +213,8 @@ function firstUserText(messages: Message[]): string {
 // recoverable error rather than throwing it up the loop. The summary, when one
 // exists, leads the request as the compacted stand-in for older turns.
 async function* streamAssistant(deps: LoopDeps, summary: Summary | null, messages: Message[], signal: AbortSignal) {
-  const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: deps.system_prompt ?? SYSTEM_PROMPT }] }]
+  const system = `${deps.system_prompt ?? SYSTEM_PROMPT}\n\nWorking directory: ${deps.cwd}`
+  const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: system }] }]
   if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
   if (summary) prefix.push(renderSummary(summary))
   const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }
@@ -221,6 +222,12 @@ async function* streamAssistant(deps: LoopDeps, summary: Summary | null, message
   const tool_uses: ToolUseBlock[] = []
 
   for await (const event of deps.provider.stream(request, signal)) {
+    // Thinking is shown but not kept — it's the model's reasoning for this
+    // response, not part of the conversation the next turn replays.
+    if (event.type === "thinking") {
+      yield { type: "thinking", text: event.text } as EngineEvent
+      continue
+    }
     if (event.type === "text") {
       text_parts.push(event.text)
       yield { type: "text", text: event.text } as EngineEvent

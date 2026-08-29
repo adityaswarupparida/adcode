@@ -254,13 +254,22 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
   // The spinner clears its whole line when it stops, so it may only run when the
   // cursor sits on a clean line — never mid-stream, where it would erase text.
   let line_clean = true
+  let thinking = false
   spinner.start()
   let value = await turn.next()
   while (!value.done) {
     spinner.stop()
     const event = value.value
 
+    // Start the answer on its own line so it doesn't run on from the reasoning.
+    if (thinking && event.type === "text") process.stdout.write("\n")
+    thinking = event.type === "thinking"
+
     switch (event.type) {
+      case "thinking":
+        process.stdout.write(dim(event.text))
+        line_clean = false
+        break
       case "text":
         process.stdout.write(event.text)
         line_clean = false

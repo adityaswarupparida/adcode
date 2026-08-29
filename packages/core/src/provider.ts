@@ -6,6 +6,7 @@ import type { ToolSchema } from "./tool"
 export type ProviderErrorKind = "context_exceeded" | "connection" | "malformed" | "unknown"
 
 export type ProviderEvent =
+  | { type: "thinking"; text: string }
   | { type: "text"; text: string }
   | { type: "tool_call"; id: string; name: string; input: Record<string, unknown> }
   | { type: "done"; stop_reason: "end_turn" | "tool_use" }

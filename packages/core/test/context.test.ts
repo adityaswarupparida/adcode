@@ -191,5 +191,35 @@ test("run leads with the system prompt, then standing instructions", async () =>
     .filter((message) => message.role === "system")
     .map((message) => (message.content[0] as { text: string }).text)
   expect(systemText[0]).toContain("You are adcode")
+  expect(systemText[0]).toContain("Working directory:")
   expect(systemText.some((body) => body.includes("ALWAYS run tests"))).toBe(true)
+})
+
+test("run surfaces thinking as an event but keeps it out of the message", async () => {
+  const provider: ModelProvider = {
+    name: "think",
+    supports_tools: true,
+    async *stream() {
+      yield { type: "thinking", text: "let me plan" }
+      yield { type: "text", text: "answer" }
+      yield { type: "done", stop_reason: "end_turn" }
+    },
+  }
+  const store = createMemoryStore()
+  const session_id = await store.create_session({ title: "t", cwd: process.cwd() })
+  const allowAll = createPermissionEngine(() => "ask", async () => "allow")
+  const deps = { provider, store, permission: allowAll, tools: [], cwd: process.cwd(), files: createFileState() }
+
+  const events: EngineEvent[] = []
+  const generator = run({ session_id, messages: [text("user", "hi")], deps, signal: new AbortController().signal })
+  for (let step = await generator.next(); !step.done; step = await generator.next()) events.push(step.value)
+
+  expect(events.some((event) => event.type === "thinking")).toBe(true)
+  const assistant = replayContext(await store.read_events(session_id))
+    .messages.filter((message) => message.role === "assistant")
+    .flatMap((message) => message.content)
+    .map((block) => (block as { text?: string }).text ?? "")
+    .join("")
+  expect(assistant).toContain("answer")
+  expect(assistant).not.toContain("let me plan")
 })

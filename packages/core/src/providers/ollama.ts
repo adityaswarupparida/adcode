@@ -84,6 +84,9 @@ async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSigna
         return
       }
 
+      const thinking = frame.message?.thinking
+      if (thinking) yield { type: "thinking", text: thinking }
+
       const text = frame.message?.content
       if (text) yield { type: "text", text }
 
@@ -108,6 +111,7 @@ async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSigna
 type OllamaFrame = {
   message?: {
     content?: string
+    thinking?: string
     tool_calls?: { function: { name: string; arguments?: Record<string, unknown> } }[]
   }
   done?: boolean
