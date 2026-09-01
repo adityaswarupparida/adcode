@@ -2,7 +2,7 @@
 // the glob/grep behaviors, exercised against real files in a temp directory.
 
 import { test, expect } from "bun:test"
-import { mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { confine } from "../src/paths"
@@ -104,4 +104,15 @@ test("glob finds file names and grep finds file contents", async () => {
 
   const grepped = await grep.run({ pattern: "const y" }, ctx(root))
   expect(grepped.output).toContain("a.ts:2:")
+})
+
+test("grep's glob filter matches files at any depth", async () => {
+  const root = tempRoot()
+  mkdirSync(join(root, "src"))
+  writeFileSync(join(root, "src", "deep.ts"), "const target = 1")
+  writeFileSync(join(root, "note.md"), "const target = 2")
+
+  const grepped = await grep.run({ pattern: "target", glob: "*.ts" }, ctx(root))
+  expect(grepped.output).toContain("src/deep.ts:1:")
+  expect(grepped.output).not.toContain("note.md")
 })

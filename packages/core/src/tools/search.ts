@@ -1,7 +1,7 @@
 // Search tools: glob (match file names) and grep (match file contents). Both are
 // read-only and safe to run in parallel.
 
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { z } from "zod"
 import { confine } from "../paths"
 import { defineTool, type ToolResult } from "../tool"
@@ -41,9 +41,14 @@ export const grep = defineTool({
     const regex = safeRegex(input.pattern)
     if (!regex) return { output: `invalid regex: ${input.pattern}`, is_error: true }
 
+    // A glob filter matches at any depth (like ripgrep's -g): test it against the
+    // full path and the bare filename, so `*.ts` finds every .ts file, not just
+    // ones in the top directory.
+    const filter = input.glob ? new Bun.Glob(input.glob) : undefined
     const results: string[] = []
-    for await (const rel of new Bun.Glob(input.glob ?? "**/*").scan({ cwd: base, onlyFiles: true })) {
+    for await (const rel of new Bun.Glob("**/*").scan({ cwd: base, onlyFiles: true })) {
       if (results.length >= MAX_MATCHES) break
+      if (filter && !filter.match(rel) && !filter.match(basename(rel))) continue
       const text = await Bun.file(join(base, rel)).text().catch(() => "")
       for (const [index, line] of text.split("\n").entries()) {
         if (!regex.test(line)) continue
