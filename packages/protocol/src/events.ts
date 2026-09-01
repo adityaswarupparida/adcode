@@ -18,7 +18,7 @@ export type EngineEvent =
   | { type: "permission"; tool: string; verdict: "allow" | "deny"; reason?: string }
   | { type: "notice"; text: string }
   | { type: "error"; kind: string; message: string }
-  | { type: "turn_end"; reason: TurnReason; error?: string }
+  | { type: "turn_end"; reason: TurnReason; error?: string; duration_ms: number; tokens: number }
 
 /** Why a turn ended. Mirrors the final `turn_end` event. */
 export type TurnResult = { reason: TurnReason; error?: string }

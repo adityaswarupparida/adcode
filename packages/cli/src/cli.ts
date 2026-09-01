@@ -292,6 +292,7 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
         break
       case "turn_end":
         process.stdout.write("\n")
+        console.log(dim(`  ${(event.duration_ms / 1000).toFixed(1)}s · ${formatTokens(event.tokens)} tokens`))
         line_clean = true
         break
       default:
@@ -310,6 +311,10 @@ function preview(output: string, is_error: boolean) {
   const firstLine = output.split("\n")[0] ?? ""
   const trimmed = firstLine.length > 100 ? `${firstLine.slice(0, 100)}…` : firstLine
   return is_error ? red(trimmed) : trimmed
+}
+
+function formatTokens(tokens: number): string {
+  return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : `${tokens}`
 }
 
 main()

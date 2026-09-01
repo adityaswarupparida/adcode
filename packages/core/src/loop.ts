@@ -36,6 +36,10 @@ const MAX_TOOL_CONCURRENCY = 10
 const SYSTEM_ALLOWANCE = 512
 // Leave the most recent turns un-stubbed — they're the active working set.
 const STUB_KEEP_RECENT = 6
+// Stubbing rewrites past turns and so resets the prompt cache; batch it every few
+// turns rather than every turn, but stub eagerly once the window fills past this.
+const STUB_EVERY = 5
+const STUB_PRESSURE = 0.6
 
 export type RunParams = {
   session_id: string
@@ -54,6 +58,7 @@ type State = {
   turn: number
   transition: string
   attempted_compaction: boolean
+  started: number
 }
 
 const DEFAULT_MAX_TURNS = 20
@@ -77,11 +82,12 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     turn: 0,
     transition: "start",
     attempted_compaction: false,
+    started: Date.now(),
   }
 
   while (true) {
     yield { type: "turn_start", turn: state.turn }
-    if (state.turn >= max_turns) return yield* end(deps, params.session_id, { reason: "max_turns" })
+    if (state.turn >= max_turns) return yield* end(deps, params.session_id, { reason: "max_turns" }, state)
 
     // Keep the working set under the trigger before spending a request on it.
     yield* maybeCompact(deps, params.session_id, state, signal)
@@ -96,7 +102,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
           kind: "context_exceeded",
           message: "context is full even after compacting — /clear to start fresh, or --resume to continue with the summary",
         }
-        return yield* end(deps, params.session_id, { reason: "error", error: "context_exceeded" })
+        return yield* end(deps, params.session_id, { reason: "error", error: "context_exceeded" }, state)
       }
       yield* forceCompact(deps, params.session_id, state, signal)
       state.attempted_compaction = true
@@ -107,7 +113,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
 
     if (streamed.error) {
       yield { type: "error", kind: streamed.error, message: streamed.message ?? streamed.error }
-      return yield* end(deps, params.session_id, { reason: "error", error: streamed.error })
+      return yield* end(deps, params.session_id, { reason: "error", error: streamed.error }, state)
     }
 
     const assistant: Message = { role: "assistant", content: streamed.content }
@@ -115,7 +121,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     state.messages = [...state.messages, assistant]
 
     const tool_uses = assistant.content.filter(isToolUse)
-    if (tool_uses.length === 0) return yield* end(deps, params.session_id, { reason: "completed" })
+    if (tool_uses.length === 0) return yield* end(deps, params.session_id, { reason: "completed" }, state)
 
     // Execute tools. Consecutive concurrency-safe tools run in parallel; the
     // rest run one at a time. Every tool_use produces exactly one result
@@ -140,7 +146,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     yield* commit(deps, params.session_id, tool_message)
     state.messages = [...state.messages, tool_message]
 
-    if (signal.aborted) return yield* end(deps, params.session_id, { reason: "aborted" })
+    if (signal.aborted) return yield* end(deps, params.session_id, { reason: "aborted" }, state)
 
     state.turn += 1
     state.transition = "next_turn"
@@ -175,7 +181,10 @@ export function contextBudget(
 // trigger. A no-op without a budget or when nothing is old enough to fold.
 async function* maybeCompact(deps: LoopDeps, session_id: string, state: State, signal: AbortSignal) {
   if (!state.budget) return
-  state.messages = stubStaleResults(state.messages, STUB_KEEP_RECENT)
+  const pressured = contextTokens(state.summary, state.messages) > state.budget.trigger * STUB_PRESSURE
+  if (pressured || state.turn % STUB_EVERY === 0) {
+    state.messages = stubStaleResults(state.messages, STUB_KEEP_RECENT)
+  }
   if (contextTokens(state.summary, state.messages) < state.budget.trigger) return
   yield* runCompaction(deps, session_id, state, state.budget, signal)
 }
@@ -187,13 +196,20 @@ async function* forceCompact(deps: LoopDeps, session_id: string, state: State, s
 }
 
 async function* runCompaction(deps: LoopDeps, session_id: string, state: State, budget: Budget, signal: AbortSignal) {
+  const before = contextTokens(state.summary, state.messages)
+  const started = Date.now()
   const result = await compact(deps.provider, state.summary, state.messages, budget, state.pinned, signal)
   if (!result) return
   state.summary = result.summary
   state.messages = result.messages
   const payload: CompactionPayload = { summary: result.summary, kept: result.messages }
   await deps.store.append_event(session_id, COMPACTION_EVENT, payload)
-  yield { type: "notice", text: "compacted context" } as EngineEvent
+  const after = contextTokens(result.summary, result.messages)
+  yield { type: "notice", text: `compacted context: ${before} → ${after} tokens in ${seconds(started)}` } as EngineEvent
+}
+
+function seconds(since: number): string {
+  return `${((Date.now() - since) / 1000).toFixed(1)}s`
 }
 
 function contextTokens(summary: Summary | null, messages: Message[]): number {
@@ -325,8 +341,10 @@ async function* commit(deps: LoopDeps, session_id: string, message: Message) {
   yield { type: "message", message } as EngineEvent
 }
 
-async function* end(deps: LoopDeps, session_id: string, result: TurnResult) {
+async function* end(deps: LoopDeps, session_id: string, result: TurnResult, state: State) {
+  const duration_ms = Date.now() - state.started
+  const tokens = contextTokens(state.summary, state.messages)
   await deps.store.append_event(session_id, "turn_end", result)
-  yield { type: "turn_end", reason: result.reason, error: result.error } as EngineEvent
+  yield { type: "turn_end", reason: result.reason, error: result.error, duration_ms, tokens } as EngineEvent
   return result
 }

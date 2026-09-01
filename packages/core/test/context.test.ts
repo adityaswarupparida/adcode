@@ -147,7 +147,11 @@ test("run compacts past the trigger, emits a notice, and persists a boundary", a
   for (let step = await generator.next(); !step.done; step = await generator.next()) events.push(step.value)
 
   const notices = events.filter((event) => event.type === "notice").map((event) => (event as { text: string }).text)
-  expect(notices.some((notice) => notice.includes("compacted"))).toBe(true)
+  expect(notices.some((notice) => notice.includes("compacted") && notice.includes("tokens"))).toBe(true)
+
+  const turn_end = events.find((event) => event.type === "turn_end") as { duration_ms: number; tokens: number } | undefined
+  expect(turn_end?.duration_ms).toBeGreaterThanOrEqual(0)
+  expect(turn_end?.tokens).toBeGreaterThan(0)
 
   const stored = await store.read_events(session_id)
   expect(stored.some((event) => event.type === COMPACTION_EVENT)).toBe(true)
