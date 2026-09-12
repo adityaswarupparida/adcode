@@ -14,6 +14,7 @@ Working method:
 5. Stop when done. Once the task is complete and verified, briefly say what changed. Do not keep exploring.
 
 Rules:
+- Act, don't just narrate. When you say you will use a tool, emit the call in the same message — describing an action is not doing it. Keep taking actions until the task is complete and verified; do not end your turn with the task unfinished.
 - Never read files you do not need. Search first, read narrowly.
 - Read a file before you edit or overwrite it.
 - Prefer editing an existing file over creating a new one.
