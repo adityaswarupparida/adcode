@@ -31,14 +31,14 @@ export const glob = defineTool({
 export const grep = defineTool({
   name: "grep",
   description: "Search file contents for a regular expression, relative to the working directory.",
-  input: z.object({ pattern: z.string(), path: z.string().optional(), glob: z.string().optional() }),
+  input: z.object({ pattern: z.string(), path: z.string().optional(), glob: z.string().optional(), ignore_case: z.boolean().optional() }),
   read_only: true,
   concurrency_safe: true,
   async run(input, ctx) {
     const base = confine(ctx.cwd, input.path ?? ".")
     if (!base) return outside(input.path ?? ".")
 
-    const regex = safeRegex(input.pattern)
+    const regex = safeRegex(input.pattern, input.ignore_case)
     if (!regex) return { output: `invalid regex: ${input.pattern}`, is_error: true }
 
     // A glob filter matches at any depth (like ripgrep's -g): test it against the
@@ -64,9 +64,9 @@ function outside(path: string): ToolResult {
   return { output: `path is outside the working directory: ${path}`, is_error: true }
 }
 
-function safeRegex(pattern: string): RegExp | undefined {
+function safeRegex(pattern: string, ignoreCase?: boolean): RegExp | undefined {
   try {
-    return new RegExp(pattern)
+    return new RegExp(pattern, ignoreCase ? "i" : undefined)
   } catch {
     return undefined
   }

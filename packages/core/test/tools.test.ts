@@ -172,3 +172,18 @@ test("grep's glob filter matches files at any depth", async () => {
   expect(grepped.output).toContain("src/deep.ts:1:")
   expect(grepped.output).not.toContain("note.md")
 })
+
+test("grep ignore_case option matches case-insensitively", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "test.ts"), "CONST x = 1\nconst y = 2\nConst z = 3")
+
+  const caseSensitive = await grep.run({ pattern: "CONST" }, ctx(root))
+  expect(caseSensitive.output).toContain("CONST")
+  expect(caseSensitive.output).not.toContain("const y")
+  expect(caseSensitive.output).not.toContain("Const z")
+
+  const caseInsensitive = await grep.run({ pattern: "const", ignore_case: true }, ctx(root))
+  expect(caseInsensitive.output).toContain("CONST")
+  expect(caseInsensitive.output).toContain("const y")
+  expect(caseInsensitive.output).toContain("Const z")
+})
