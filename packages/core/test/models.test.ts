@@ -21,7 +21,16 @@ test("resolveProvider rejects an unknown model", () => {
   expect(() => resolveProvider(DEFAULT_MODELS_CONFIG, "nope")).toThrow("unknown model")
 })
 
+test("resolveProvider builds an openai-compatible provider and reads the key from the environment", () => {
+  process.env.OPENAI_API_KEY = "test-key"
+  const config = ModelsConfig.parse({
+    default: "g",
+    models: { g: { provider: "openai", model: "gpt-5" } },
+  })
+  expect(resolveProvider(config, "g").name).toBe("openai:gpt-5")
+})
+
 test("ModelsConfig rejects a malformed config", () => {
   expect(ModelsConfig.safeParse({ default: "a" }).success).toBe(false)
-  expect(ModelsConfig.safeParse({ default: "a", models: { a: { provider: "openai", model: "x" } } }).success).toBe(false)
+  expect(ModelsConfig.safeParse({ default: "a", models: { a: { provider: "anthropic", model: "x" } } }).success).toBe(false)
 })

@@ -1,0 +1,240 @@
+// The Groq adapter: talks to Groq's OpenAI-compatible chat-completions endpoint
+// and normalizes its Server-Sent-Events stream into ProviderEvents. Tool-call
+// parsing lives here, not the loop. The same code works against any
+// OpenAI-compatible backend by overriding the host and key.
+
+import type { Message } from "@adcode/protocol"
+import { isToolResult, isToolUse } from "@adcode/protocol"
+import type { ModelProvider, PreflightResult, ProviderEvent, ProviderRequest } from "../provider"
+
+export type GroqConfig = {
+  model: string
+  // The API key. Read from the environment by the registry, never stored in
+  // config, so a key is never written to disk.
+  api_key: string | undefined
+  host?: string
+  context_size?: number
+}
+
+const DEFAULT_HOST = "https://api.groq.com/openai/v1"
+
+// A safe default window, raised or lowered per model in models.json.
+export const GROQ_DEFAULT_CONTEXT_SIZE = 131_072
+
+export function createGroqProvider(config: GroqConfig): ModelProvider {
+  const host = config.host ?? DEFAULT_HOST
+  const api_key = config.api_key
+  const context_size = config.context_size ?? GROQ_DEFAULT_CONTEXT_SIZE
+  return {
+    name: `groq:${config.model}`,
+    supports_tools: true,
+    context_size,
+
+    async preflight() {
+      return checkKey(host, api_key)
+    },
+
+    async *stream(request, signal) {
+      if (!api_key) {
+        yield { type: "error", kind: "unknown", message: "the API key is not set" }
+        return
+      }
+
+      const response = await fetch(`${host}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${api_key}` },
+        body: JSON.stringify({
+          model: config.model,
+          messages: toOpenAIMessages(request.messages),
+          ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
+          stream: true,
+        }),
+        signal,
+      }).catch((error) => error as Error)
+
+      if (response instanceof Error) {
+        yield { type: "error", kind: "connection", message: `cannot reach Groq: ${response.message}` }
+        return
+      }
+      if (!response.ok || !response.body) {
+        yield { type: "error", kind: errorKind(response.status), message: await describeError(response) }
+        return
+      }
+
+      yield* parseStream(response.body, signal)
+    },
+  }
+}
+
+// Groq streams Server-Sent Events: `data: {json}` lines, a blank line between
+// events, and a final `data: [DONE]`. A frame carries content and/or reasoning
+// deltas, and tool calls whose arguments arrive as string fragments across
+// frames, keyed by index — so they are accumulated and parsed once at the end.
+async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<ProviderEvent> {
+  const decoder = new TextDecoder()
+  let buffer = ""
+  const calls: ToolCallParts[] = []
+
+  for await (const chunk of body) {
+    if (signal.aborted) return
+    buffer += decoder.decode(chunk, { stream: true })
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith("data:")) continue
+      const data = trimmed.slice("data:".length).trim()
+      if (data === "[DONE]") {
+        for (const event of toolCallEvents(calls)) yield event
+        yield { type: "done", stop_reason: calls.length > 0 ? "tool_use" : "end_turn" }
+        return
+      }
+
+      const frame = parseFrame(data)
+      if (!frame) {
+        yield { type: "error", kind: "malformed", message: "unparseable groq frame" }
+        return
+      }
+
+      const delta = frame.choices?.[0]?.delta
+      // gpt-oss and other reasoning models put their thoughts in `reasoning`;
+      // some OpenAI-compatible servers use `reasoning_content`. Accept either.
+      const reasoning = delta?.reasoning ?? delta?.reasoning_content
+      if (reasoning) yield { type: "thinking", text: reasoning }
+      if (delta?.content) yield { type: "text", text: delta.content }
+      for (const call of delta?.tool_calls ?? []) accumulate(calls, call)
+    }
+  }
+
+  // The stream ended without a [DONE] sentinel; emit what accumulated anyway.
+  for (const event of toolCallEvents(calls)) yield event
+  yield { type: "done", stop_reason: calls.length > 0 ? "tool_use" : "end_turn" }
+}
+
+type ToolCallParts = { id?: string; name?: string; arguments: string }
+
+type ToolCallFragment = { index: number; id?: string; function?: { name?: string; arguments?: string } }
+
+type GroqFrame = {
+  choices?: {
+    delta?: {
+      content?: string
+      reasoning?: string
+      reasoning_content?: string
+      tool_calls?: ToolCallFragment[]
+    }
+  }[]
+}
+
+// Merge one streamed tool-call fragment into the accumulator at its index: the id
+// and name arrive once, the arguments as a growing string.
+function accumulate(calls: ToolCallParts[], fragment: ToolCallFragment) {
+  const slot = (calls[fragment.index] ??= { arguments: "" })
+  if (fragment.id) slot.id = fragment.id
+  if (fragment.function?.name) slot.name = fragment.function.name
+  if (fragment.function?.arguments) slot.arguments += fragment.function.arguments
+}
+
+function toolCallEvents(calls: ToolCallParts[]): ProviderEvent[] {
+  const events: ProviderEvent[] = []
+  calls.forEach((call, index) => {
+    if (!call) return
+    events.push({ type: "tool_call", id: call.id ?? `call_${index + 1}`, name: call.name ?? "", input: parseArguments(call.arguments) })
+  })
+  return events
+}
+
+// Tool arguments are a JSON string; a malformed one becomes empty input rather
+// than failing the whole turn, so a single bad call doesn't abort the loop.
+function parseArguments(raw: string): Record<string, unknown> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function parseFrame(data: string): GroqFrame | undefined {
+  try {
+    return JSON.parse(data) as GroqFrame
+  } catch {
+    return undefined
+  }
+}
+
+// Map our content-block messages to OpenAI's shape. A tool result becomes its own
+// `tool` message keyed by the call id; an assistant turn carries its tool calls
+// alongside any text.
+function toOpenAIMessages(messages: Message[]) {
+  const out: Record<string, unknown>[] = []
+  for (const message of messages) {
+    const tool_results = message.content.filter(isToolResult)
+    if (tool_results.length > 0) {
+      for (const block of tool_results) out.push({ role: "tool", tool_call_id: block.tool_use_id, content: block.output })
+      continue
+    }
+
+    const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("")
+    const tool_calls = message.content.filter(isToolUse).map((block) => ({
+      id: block.id,
+      type: "function",
+      function: { name: block.name, arguments: JSON.stringify(block.input) },
+    }))
+    if (message.role === "assistant" && tool_calls.length > 0) {
+      out.push({ role: "assistant", content: text || null, tool_calls })
+    } else {
+      out.push({ role: message.role, content: text })
+    }
+  }
+  return out
+}
+
+function toOpenAITools(tools: ProviderRequest["tools"]) {
+  return tools.map((tool) => ({
+    type: "function",
+    function: { name: tool.name, description: tool.description, parameters: tool.input_schema },
+  }))
+}
+
+// Verify the key is present and accepted before the first turn, so a missing or
+// bad key fails at the door rather than mid-conversation. A reachable server that
+// answers anything but 401 is treated as usable.
+async function checkKey(host: string, api_key: string | undefined): Promise<PreflightResult> {
+  if (!api_key) return { ok: false, message: "the API key is not set" }
+  const response = await fetch(`${host}/models`, { headers: { authorization: `Bearer ${api_key}` } }).catch(
+    (error) => error as Error,
+  )
+  if (response instanceof Error) return { ok: false, message: `cannot reach Groq at ${host}` }
+  if (response.status === 401) return { ok: false, message: "Groq rejected the API key (401)" }
+  return { ok: true }
+}
+
+function errorKind(status: number): "connection" | "unknown" {
+  return status >= 500 ? "connection" : "unknown"
+}
+
+// Surface Groq's own error text instead of a bare status code.
+async function describeError(response: Response): Promise<string> {
+  const body = await response.text().catch(() => "")
+  const detail = errorDetail(body)
+  return detail ? `${response.status}: ${detail}` : `Groq ${response.status}`
+}
+
+function errorDetail(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    if (parsed && typeof parsed === "object" && "error" in parsed) {
+      const error = (parsed as { error: unknown }).error
+      if (typeof error === "string") return error
+      if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
+        return error.message
+      }
+    }
+  } catch {
+    // body wasn't JSON; fall through
+  }
+  return undefined
+}
