@@ -4,8 +4,10 @@
 
 import { test, expect } from "bun:test"
 import type { EngineEvent, Message } from "@adcode/protocol"
-import { run, computeContextBudget } from "../src/loop"
-import type { ModelProvider } from "../src/provider"
+import { z } from "zod"
+import { run, computeContextBudget, contextBudget } from "../src/loop"
+import { defineTool } from "../src/tool"
+import type { ModelProvider, ProviderEvent } from "../src/provider"
 import { createPermissionEngine } from "../src/permission"
 import { createMemoryStore } from "../src/stores/memory"
 import { createFileState } from "../src/file-state"
@@ -164,6 +166,13 @@ test("standing instructions come off the usable window", () => {
   expect(withInstructions!.trigger).toBeLessThan(without!.trigger)
 })
 
+test("the repo map is counted against the usable window", () => {
+  const provider = createFakeProvider([], { context_size: 32_768 })
+  const bare = contextBudget({ provider, tools: [] })
+  const grounded = contextBudget({ provider, tools: [], repo_map: "x".repeat(8_000) })
+  expect(grounded!.trigger).toBeLessThan(bare!.trigger)
+})
+
 test("run leads with the system prompt, then standing instructions", async () => {
   let captured: Message[] = []
   const provider: ModelProvider = {
@@ -197,6 +206,54 @@ test("run leads with the system prompt, then standing instructions", async () =>
   expect(systemText[0]).toContain("You are adcode")
   expect(systemText[0]).toContain("Working directory:")
   expect(systemText.some((body) => body.includes("ALWAYS run tests"))).toBe(true)
+})
+
+// A tool that succeeds without touching the filesystem, so a scripted turn can
+// exercise the loop's change/verify tracking by name alone.
+const okTool = (name: string) =>
+  defineTool({
+    name,
+    description: name,
+    input: z.object({ command: z.string().optional() }),
+    read_only: true,
+    concurrency_safe: false,
+    async run() {
+      return { output: "ok", is_error: false }
+    },
+  })
+
+async function noticesFrom(tools: ReturnType<typeof okTool>[], turns: ProviderEvent[][]): Promise<string[]> {
+  const store = createMemoryStore()
+  const session_id = await store.create_session({ title: "t", cwd: process.cwd() })
+  const allowAll = createPermissionEngine(() => "allow", async () => "allow")
+  const deps = { provider: createFakeProvider(turns), store, permission: allowAll, tools, cwd: process.cwd(), files: createFileState() }
+  const events: EngineEvent[] = []
+  const generator = run({ session_id, messages: [text("user", "go")], deps, signal: new AbortController().signal })
+  for (let step = await generator.next(); !step.done; step = await generator.next()) events.push(step.value)
+  return events.filter((event) => event.type === "notice").map((event) => (event as { text: string }).text)
+}
+
+test("a completed turn that changed code without verifying is flagged", async () => {
+  const notices = await noticesFrom(
+    [okTool("edit")],
+    [
+      [{ type: "tool_call", id: "1", name: "edit", input: {} }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "text", text: "done" }, { type: "done", stop_reason: "end_turn" }],
+    ],
+  )
+  expect(notices.some((notice) => notice.includes("no test or build"))).toBe(true)
+})
+
+test("a change followed by a test run is not flagged", async () => {
+  const notices = await noticesFrom(
+    [okTool("edit"), okTool("bash")],
+    [
+      [{ type: "tool_call", id: "1", name: "edit", input: {} }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "tool_call", id: "2", name: "bash", input: { command: "bun test" } }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "text", text: "done" }, { type: "done", stop_reason: "end_turn" }],
+    ],
+  )
+  expect(notices.some((notice) => notice.includes("no test or build"))).toBe(false)
 })
 
 test("run surfaces thinking as an event but keeps it out of the message", async () => {

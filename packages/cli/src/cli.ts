@@ -16,6 +16,7 @@ import {
   DEFAULT_MODELS_CONFIG,
   createSqliteStore,
   createFileState,
+  buildRepoMap,
   replayContext,
   compact,
   contextBudget,
@@ -26,6 +27,7 @@ import {
   edit,
   glob,
   grep,
+  createTodoTool,
   type SessionMeta,
   type SessionStore,
   type LoopDeps,
@@ -80,6 +82,7 @@ async function main() {
   }
 
   const instructions = await loadInstructions(cwd)
+  const repo_map = await buildRepoMap(cwd)
 
   const deps = {
     provider,
@@ -89,10 +92,11 @@ async function main() {
       const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
       return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
     }),
-    tools: [bash, read, write, edit, glob, grep],
+    tools: [bash, read, write, edit, glob, grep, createTodoTool()],
     cwd,
     files: createFileState(),
     instructions,
+    repo_map,
   }
 
   const resumed = process.argv.includes("--resume") ? await pickSession(rl, store) : undefined

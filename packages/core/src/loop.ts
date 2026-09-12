@@ -25,6 +25,9 @@ export type LoopDeps = {
   // Standing instructions (AGENTS.md), prepended to every request and never
   // compacted. Part of the fixed overhead that comes off the usable window.
   instructions?: string
+  // A shallow map of the repository, sent once as grounding so the agent starts
+  // oriented. Fixed overhead, like instructions.
+  repo_map?: string
   // Overrides the built-in agent system prompt; defaults to SYSTEM_PROMPT.
   system_prompt?: string
 }
@@ -59,6 +62,11 @@ type State = {
   transition: string
   attempted_compaction: boolean
   started: number
+  // Whether the agent has changed a file this turn, and whether it has since run
+  // a test or build — so a completed turn that changed code without verifying can
+  // be flagged rather than trusted.
+  changed_files: boolean
+  ran_verification: boolean
 }
 
 const DEFAULT_MAX_TURNS = 20
@@ -83,6 +91,8 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     transition: "start",
     attempted_compaction: false,
     started: Date.now(),
+    changed_files: false,
+    ran_verification: false,
   }
 
   while (true) {
@@ -133,10 +143,11 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
         batch.length > 1
           ? await mapConcurrent(batch, MAX_TOOL_CONCURRENCY, (tool_use) => resolveToolUse(deps, tool_use, signal))
           : [await resolveToolUse(deps, batch[0]!, signal)]
-      for (const item of resolved) {
+      for (const [index, item] of resolved.entries()) {
         for (const event of item.events) yield event
         // Cap oversized output at ingestion so one big result can't blow the budget.
         const result = cap ? { ...item.result, output: capToolOutput(item.result.output, cap) } : item.result
+        observeChange(state, batch[index]!, result)
         results.push(result)
         yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error }
       }
@@ -171,9 +182,9 @@ export function computeContextBudget(
 // The budget for a set of deps, counting the system prompt and instructions the
 // loop actually sends. Shared by the loop and the CLI's manual /compact.
 export function contextBudget(
-  deps: Pick<LoopDeps, "provider" | "tools" | "instructions" | "system_prompt">,
+  deps: Pick<LoopDeps, "provider" | "tools" | "instructions" | "repo_map" | "system_prompt">,
 ): Budget | null {
-  const fixed_text = (deps.system_prompt ?? SYSTEM_PROMPT) + (deps.instructions ?? "")
+  const fixed_text = (deps.system_prompt ?? SYSTEM_PROMPT) + (deps.instructions ?? "") + (deps.repo_map ?? "")
   return computeContextBudget(deps.provider.context_size, deps.tools, fixed_text)
 }
 
@@ -231,6 +242,7 @@ function firstUserText(messages: Message[]): string {
 async function* streamAssistant(deps: LoopDeps, summary: Summary | null, messages: Message[], signal: AbortSignal) {
   const system = `${deps.system_prompt ?? SYSTEM_PROMPT}\n\nWorking directory: ${deps.cwd}`
   const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: system }] }]
+  if (deps.repo_map) prefix.push({ role: "system", content: [{ type: "text", text: deps.repo_map }] })
   if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
   if (summary) prefix.push(renderSummary(summary))
   const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }
@@ -266,6 +278,21 @@ async function* streamAssistant(deps: LoopDeps, summary: Summary | null, message
     ...tool_uses,
   ]
   return { content, error: undefined as string | undefined, message: undefined as string | undefined }
+}
+
+// A test/build/typecheck/lint invocation — the commands that actually verify a
+// change, as opposed to inspecting or running the program.
+const VERIFICATION = /\b(test|tests|build|tsc|typecheck|type-check|lint|vitest|jest|pytest|rspec|cargo (test|build|check)|go (test|build|vet)|make)\b/
+
+// Update the change/verify flags from one tool result: a successful write or edit
+// counts as a change, a test/build command as a verification.
+function observeChange(state: State, tool_use: ToolUseBlock, result: ToolResultBlock) {
+  if (result.is_error) return
+  if (tool_use.name === "write" || tool_use.name === "edit") state.changed_files = true
+  if (tool_use.name === "bash") {
+    const command = tool_use.input.command
+    if (typeof command === "string" && VERIFICATION.test(command)) state.ran_verification = true
+  }
 }
 
 type ResolvedTool = { events: EngineEvent[]; result: ToolResultBlock }
@@ -342,6 +369,11 @@ async function* commit(deps: LoopDeps, session_id: string, message: Message) {
 }
 
 async function* end(deps: LoopDeps, session_id: string, result: TurnResult, state: State) {
+  // A completed turn that changed code but never ran a check can't be trusted to
+  // have verified itself, whatever the agent said. Surface that, don't assert it.
+  if (result.reason === "completed" && state.changed_files && !state.ran_verification) {
+    yield { type: "notice", text: "files changed but no test or build was run this turn" } as EngineEvent
+  }
   const duration_ms = Date.now() - state.started
   const tokens = contextTokens(state.summary, state.messages)
   await deps.store.append_event(session_id, "turn_end", result)

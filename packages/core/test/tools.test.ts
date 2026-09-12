@@ -6,9 +6,11 @@ import { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { confine } from "../src/paths"
+import { buildRepoMap } from "../src/repo-map"
 import { createFileState } from "../src/file-state"
 import { edit, read, write } from "../src/tools/files"
 import { glob, grep } from "../src/tools/search"
+import { createTodoTool } from "../src/tools/todo"
 
 // A canonical temp root, so confine's realpath matches join() in assertions.
 function tempRoot() {
@@ -37,6 +39,19 @@ test("read unlocks edit, and edit replaces the string", async () => {
 
   expect(result.is_error).toBe(false)
   expect(await Bun.file(join(root, "f.txt")).text()).toBe("hello there")
+})
+
+test("read numbers each line so the model can cite and target edits", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "first\nsecond\nthird")
+  const c = ctx(root)
+
+  const whole = await read.run({ path: "f.txt" }, c)
+  expect(whole.output).toBe("1→first\n2→second\n3→third")
+
+  // A ranged read numbers from the real file line, not from one.
+  const ranged = await read.run({ path: "f.txt", offset: 1, limit: 1 }, c)
+  expect(ranged.output).toBe("2→second")
 })
 
 test("edit without a prior read is rejected", async () => {
@@ -104,6 +119,47 @@ test("glob finds file names and grep finds file contents", async () => {
 
   const grepped = await grep.run({ pattern: "const y" }, ctx(root))
   expect(grepped.output).toContain("a.ts:2:")
+})
+
+test("the todo tool renders the list and replaces it on each call", async () => {
+  const todo = createTodoTool()
+  const c = ctx(tempRoot())
+
+  const first = await todo.run(
+    { items: [{ content: "find the bug", status: "in_progress" }, { content: "fix it", status: "pending" }] },
+    c,
+  )
+  expect(first.output).toBe("[~] find the bug\n[ ] fix it")
+
+  // A second call replaces the list rather than appending to it.
+  const second = await todo.run({ items: [{ content: "fix it", status: "done" }] }, c)
+  expect(second.output).toBe("[x] fix it")
+
+  // A planning tool must never trigger a permission prompt.
+  expect(todo.read_only).toBe(true)
+})
+
+test("buildRepoMap renders a nested tree and skips vendored directories", async () => {
+  const root = tempRoot()
+  mkdirSync(join(root, "src"))
+  mkdirSync(join(root, "node_modules", "left-pad"), { recursive: true })
+  writeFileSync(join(root, "package.json"), "{}")
+  writeFileSync(join(root, "src", "index.ts"), "")
+  writeFileSync(join(root, "node_modules", "left-pad", "index.js"), "")
+
+  const map = await buildRepoMap(root)
+
+  expect(map).toContain("src/")
+  expect(map).toContain("index.ts")
+  expect(map).toContain("package.json")
+  expect(map).not.toContain("node_modules")
+})
+
+test("buildRepoMap caps the file count and marks the map partial", async () => {
+  const root = tempRoot()
+  for (let index = 0; index < 5; index++) writeFileSync(join(root, `f${index}.txt`), "")
+  const map = await buildRepoMap(root, 2)
+  expect(map).toContain("first 2 files")
 })
 
 test("grep's glob filter matches files at any depth", async () => {

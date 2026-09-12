@@ -11,7 +11,8 @@ const MAX_OUTPUT_CHARS = 100_000
 
 export const read = defineTool({
   name: "read",
-  description: "Read a file in the working directory, optionally a range of lines.",
+  description:
+    "Read a file in the working directory, optionally a range of lines. Output is line-numbered as `N→text`; the number is a display aid, not part of the file.",
   input: z.object({
     path: z.string(),
     offset: z.number().int().min(0).optional(),
@@ -26,15 +27,25 @@ export const read = defineTool({
     const file = Bun.file(abs)
     if (!(await file.exists())) return { output: `no such file: ${input.path}`, is_error: true }
 
-    const lines = (await file.text()).split("\n")
-    const start = input.offset ?? 0
-    const slice = lines.slice(start, input.limit ? start + input.limit : undefined).join("\n")
+    const text = await file.text()
     ctx.files.markRead(abs, statSync(abs).mtimeMs)
+    if (text === "") return { output: "(empty file)", is_error: false }
 
-    const output = slice.length > MAX_OUTPUT_CHARS ? `${slice.slice(0, MAX_OUTPUT_CHARS)}\n…[truncated]` : slice
-    return { output: output || "(empty file)", is_error: false }
+    const start = input.offset ?? 0
+    const selected = text.split("\n").slice(start, input.limit ? start + input.limit : undefined)
+    const numbered = numberLines(selected, start + 1)
+    const output = numbered.length > MAX_OUTPUT_CHARS ? `${numbered.slice(0, MAX_OUTPUT_CHARS)}\n…[truncated]` : numbered
+    return { output, is_error: false }
   },
 })
+
+// Prefix each line with its 1-based file line number, as `12→text`, so the model
+// can cite locations and target edits precisely. The prefix is display only — it
+// must be stripped before the text is used as an edit's old_string.
+function numberLines(lines: string[], firstLine: number): string {
+  const width = String(firstLine + lines.length - 1).length
+  return lines.map((line, index) => `${String(firstLine + index).padStart(width)}→${line}`).join("\n")
+}
 
 export const write = defineTool({
   name: "write",
@@ -58,7 +69,8 @@ export const write = defineTool({
 
 export const edit = defineTool({
   name: "edit",
-  description: "Replace an exact string in a file. Fails if the string is missing, or not unique unless replace_all is set.",
+  description:
+    "Replace an exact string in a file. old_string must match the file exactly — do not include the `N→` line-number prefixes that read shows. Fails if the string is missing, or not unique unless replace_all is set.",
   input: z.object({
     path: z.string(),
     old_string: z.string().min(1),
