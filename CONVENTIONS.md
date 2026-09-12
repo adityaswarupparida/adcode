@@ -133,6 +133,10 @@ affected package or area when helpful, e.g. `protocol`, `core`, `cli`, or `docs`
 Examples: `fix(cli): interrupt keeps the session`, `docs: add contributing guide`,
 `chore(core): centralize constants`.
 
+Keep the message to the change itself. Never add tool or co-author trailers — no
+`Co-Authored-By:`, no `Claude-Session:`, no "Generated with" lines. The history records
+what changed, not what wrote it.
+
 ---
 
 ## 10. Glossary
