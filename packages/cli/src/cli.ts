@@ -76,6 +76,11 @@ async function main() {
   const spinner = createSpinner()
 
   const config = await loadModelsConfig()
+  if (!config) {
+    rl.close()
+    store.close()
+    return
+  }
   let model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
   // A configured model uses its settings; any other name is an ad-hoc Ollama model.
   const provider = config.models[model] ? resolveProvider(config, model) : createOllamaProvider({ model })
@@ -288,15 +293,26 @@ function firstUserText(messages: Message[]): string {
   return ""
 }
 
-// Load the model registry from ~/.adcode/models.json, falling back to the
-// built-in default when the file is absent or invalid.
-async function loadModelsConfig() {
-  const file = Bun.file(join(homedir(), ".adcode", "models.json"))
+// Load the model registry from ~/.adcode/models.json. A missing file uses the
+// built-in default; a broken one is reported and returns undefined so the caller
+// exits, rather than a silent fallback that hides the user's real config.
+async function loadModelsConfig(): Promise<ModelsConfig | undefined> {
+  const path = join(homedir(), ".adcode", "models.json")
+  const file = Bun.file(path)
   if (!(await file.exists())) return DEFAULT_MODELS_CONFIG
-  const parsed = ModelsConfig.safeParse(await file.json())
+
+  let raw: unknown
+  try {
+    raw = JSON.parse(await file.text())
+  } catch (error) {
+    console.log(red(`invalid JSON in ${path}: ${error instanceof Error ? error.message : String(error)}`))
+    return undefined
+  }
+
+  const parsed = ModelsConfig.safeParse(raw)
   if (!parsed.success) {
     console.log(red(`invalid models.json: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`))
-    return DEFAULT_MODELS_CONFIG
+    return undefined
   }
   return parsed.data
 }
