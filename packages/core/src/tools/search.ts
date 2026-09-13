@@ -31,7 +31,7 @@ export const glob = defineTool({
 export const grep = defineTool({
   name: "grep",
   description: "Search file contents for a regular expression, relative to the working directory.",
-  input: z.object({ pattern: z.string(), path: z.string().optional(), glob: z.string().optional(), ignore_case: z.boolean().optional() }),
+  input: z.object({ pattern: z.string(), path: z.string().optional(), glob: z.string().optional(), ignore_case: z.boolean().optional(), count_only: z.boolean().optional() }),
   read_only: true,
   concurrency_safe: true,
   async run(input, ctx) {
@@ -46,17 +46,25 @@ export const grep = defineTool({
     // ones in the top directory.
     const filter = input.glob ? new Bun.Glob(input.glob) : undefined
     const results: string[] = []
+    const counts: Record<string, number> = {}
     for await (const rel of new Bun.Glob("**/*").scan({ cwd: base, onlyFiles: true })) {
       if (results.length >= MAX_MATCHES) break
       if (filter && !filter.match(rel) && !filter.match(basename(rel))) continue
       const text = await Bun.file(join(base, rel)).text().catch(() => "")
       for (const [index, line] of text.split("\n").entries()) {
         if (!regex.test(line)) continue
-        results.push(`${rel}:${index + 1}:${line}`)
-        if (results.length >= MAX_MATCHES) break
+        if (input.count_only) counts[rel] = (counts[rel] ?? 0) + 1
+        else {
+          results.push(`${rel}:${index + 1}:${line}`)
+          if (results.length >= MAX_MATCHES) break
+        }
       }
     }
-    return { output: results.length ? results.join("\n") : "(no matches)", is_error: false }
+
+    // count_only reports one line per matching file (`path: N`); otherwise each
+    // matching line as `path:line:text`.
+    const output = input.count_only ? Object.entries(counts).map(([path, n]) => `${path}: ${n}`) : results
+    return { output: output.length ? output.join("\n") : "(no matches)", is_error: false }
   },
 })
 

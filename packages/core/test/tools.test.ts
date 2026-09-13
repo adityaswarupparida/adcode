@@ -187,3 +187,21 @@ test("grep ignore_case option matches case-insensitively", async () => {
   expect(caseInsensitive.output).toContain("const y")
   expect(caseInsensitive.output).toContain("Const z")
 })
+
+test("grep count_only option returns per-file match counts", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "a.ts"), "const x = 1\nconst y = 2\nconst z = 3")
+  writeFileSync(join(root, "b.ts"), "const w = 4\nother = 5")
+  writeFileSync(join(root, "c.md"), "no matches here")
+
+  const counted = await grep.run({ pattern: "const", count_only: true }, ctx(root))
+  expect(counted.output).toContain("a.ts: 3")
+  expect(counted.output).toContain("b.ts: 1")
+  expect(counted.output).not.toContain("c.md")
+
+  // count_only with glob filter
+  const countedTs = await grep.run({ pattern: "const", count_only: true, glob: "*.ts" }, ctx(root))
+  expect(countedTs.output).toContain("a.ts: 3")
+  expect(countedTs.output).toContain("b.ts: 1")
+  expect(countedTs.output).not.toContain("c.md")
+})
