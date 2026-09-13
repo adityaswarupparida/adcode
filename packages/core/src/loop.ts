@@ -14,6 +14,7 @@ import { renderSummary, type Summary } from "./context/summary"
 import { capToolOutput, stubStaleResults } from "./context/hygiene"
 import { COMPACTION_EVENT, type CompactionPayload } from "./context/persistence"
 import { SYSTEM_PROMPT } from "./system-prompt"
+import { noopLogger, type Logger, type LogRecord } from "./logger"
 
 export type LoopDeps = {
   provider: ModelProvider
@@ -30,6 +31,8 @@ export type LoopDeps = {
   repo_map?: string
   // Overrides the built-in agent system prompt; defaults to SYSTEM_PROMPT.
   system_prompt?: string
+  // Where structured logs go; defaults to discarding them.
+  logger?: Logger
 }
 
 const MAX_TOOL_CONCURRENCY = 10
@@ -95,6 +98,11 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     ran_verification: false,
   }
 
+  // Tag every record with the session and current turn, so a reader can stitch the
+  // run together.
+  const logger = deps.logger ?? noopLogger
+  const log = (record: LogRecord) => logger.log({ session_id: params.session_id, turn: state.turn, ...record })
+
   while (true) {
     yield { type: "turn_start", turn: state.turn }
     if (state.turn >= max_turns) return yield* end(deps, params.session_id, { reason: "max_turns" }, state)
@@ -102,7 +110,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     // Keep the working set under the trigger before spending a request on it.
     yield* maybeCompact(deps, params.session_id, state, signal)
 
-    const streamed = yield* streamAssistant(deps, state.summary, state.messages, signal)
+    const streamed = yield* streamAssistant(deps, state.summary, state.messages, signal, log)
 
     // Recoverable overflow: force a compaction and retry once before failing.
     if (streamed.error === "context_exceeded") {
@@ -148,6 +156,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
         // Cap oversized output at ingestion so one big result can't blow the budget.
         const result = cap ? { ...item.result, output: capToolOutput(item.result.output, cap) } : item.result
         observeChange(state, batch[index]!, result)
+        log({ kind: "tool", name: batch[index]!.name, input: batch[index]!.input, is_error: result.is_error, output_chars: result.output.length })
         results.push(result)
         yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error }
       }
@@ -239,13 +248,21 @@ function firstUserText(messages: Message[]): string {
 // Consume the provider stream into accumulated content, surfacing the first
 // recoverable error rather than throwing it up the loop. The summary, when one
 // exists, leads the request as the compacted stand-in for older turns.
-async function* streamAssistant(deps: LoopDeps, summary: Summary | null, messages: Message[], signal: AbortSignal) {
+async function* streamAssistant(
+  deps: LoopDeps,
+  summary: Summary | null,
+  messages: Message[],
+  signal: AbortSignal,
+  log: (record: LogRecord) => void,
+) {
   const system = `${deps.system_prompt ?? SYSTEM_PROMPT}\n\nWorking directory: ${deps.cwd}`
   const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: system }] }]
   if (deps.repo_map) prefix.push({ role: "system", content: [{ type: "text", text: deps.repo_map }] })
   if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
   if (summary) prefix.push(renderSummary(summary))
   const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }
+  log({ kind: "request", messages: request.messages, tools: request.tools.map((tool) => tool.name) })
+  const started = Date.now()
   const text_parts: string[] = []
   const tool_uses: ToolUseBlock[] = []
 
@@ -267,6 +284,7 @@ async function* streamAssistant(deps: LoopDeps, summary: Summary | null, message
       continue
     }
     if (event.type === "error") {
+      log({ kind: "response", duration_ms: Date.now() - started, error: event.kind, message: event.message })
       return { content: [], error: event.kind, message: event.message }
     }
     // done: nothing to accumulate — stop_reason is advisory, tool presence decides the loop.
@@ -277,6 +295,12 @@ async function* streamAssistant(deps: LoopDeps, summary: Summary | null, message
     ...(text_parts_joined ? [{ type: "text" as const, text: text_parts_joined }] : []),
     ...tool_uses,
   ]
+  log({
+    kind: "response",
+    duration_ms: Date.now() - started,
+    text: text_parts_joined,
+    tool_calls: tool_uses.map((tool_use) => tool_use.name),
+  })
   return { content, error: undefined as string | undefined, message: undefined as string | undefined }
 }
 
@@ -376,6 +400,7 @@ async function* end(deps: LoopDeps, session_id: string, result: TurnResult, stat
   }
   const duration_ms = Date.now() - state.started
   const tokens = contextTokens(state.summary, state.messages)
+  ;(deps.logger ?? noopLogger).log({ kind: "turn_end", session_id, turn: state.turn, reason: result.reason, error: result.error, duration_ms, tokens })
   await deps.store.append_event(session_id, "turn_end", result)
   yield { type: "turn_end", reason: result.reason, error: result.error, duration_ms, tokens } as EngineEvent
   return result

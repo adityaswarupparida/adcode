@@ -17,6 +17,7 @@ import {
   createSqliteStore,
   createFileState,
   buildRepoMap,
+  createFileLogger,
   replayContext,
   compact,
   contextBudget,
@@ -83,6 +84,9 @@ async function main() {
 
   const instructions = await loadInstructions(cwd)
   const repo_map = await buildRepoMap(cwd)
+  // One JSONL log per launch, so a run's calls are all in one greppable file.
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+  const logger = createFileLogger(join(homedir(), ".adcode", "logs", `${stamp}.jsonl`))
 
   const deps = {
     provider,
@@ -97,6 +101,7 @@ async function main() {
     files: createFileState(),
     instructions,
     repo_map,
+    logger,
   }
 
   const resumed = process.argv.includes("--resume") ? await pickSession(rl, store) : undefined
