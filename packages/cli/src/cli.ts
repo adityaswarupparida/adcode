@@ -41,6 +41,7 @@ import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
 const red = (text: string) => `\x1b[31m${text}\x1b[0m`
 const cyan = (text: string) => `\x1b[36m${text}\x1b[0m`
+const green = (text: string) => `\x1b[32m${text}\x1b[0m`
 
 // A "thinking…" spinner for the gaps where the engine is busy but nothing is
 // streaming yet. A no-op off a TTY so it never garbles piped output.
@@ -377,7 +378,10 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
         line_clean = false
         break
       case "tool_use":
-        console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
+        // Show edits and writes as a +/- diff so the change is legible before it
+        // runs; other tools print their arguments as a one-liner.
+        if (event.name === "edit" || event.name === "write") renderDiff(event.name, event.input)
+        else console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
         line_clean = true
         break
       case "tool_result":
@@ -407,6 +411,27 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
   }
   spinner.stop()
   return value.value
+}
+
+const MAX_DIFF_LINES = 30
+
+// Render an edit or write as a +/- diff: an edit shows old_string removed and
+// new_string added; a write has no prior content, so its content is all added.
+function renderDiff(name: string, input: Record<string, unknown>) {
+  const path = typeof input.path === "string" ? input.path : ""
+  console.log(dim(`\n⏺ ${name} ${path}`))
+  if (name === "edit") {
+    printDiffSide(input.old_string, "-", red)
+    printDiffSide(input.new_string, "+", green)
+  } else {
+    printDiffSide(input.content, "+", green)
+  }
+}
+
+function printDiffSide(value: unknown, marker: string, color: (text: string) => string) {
+  const lines = (typeof value === "string" ? value : "").split("\n")
+  for (const line of lines.slice(0, MAX_DIFF_LINES)) console.log(color(`  ${marker} ${line}`))
+  if (lines.length > MAX_DIFF_LINES) console.log(dim(`  … ${lines.length - MAX_DIFF_LINES} more`))
 }
 
 function preview(output: string, is_error: boolean) {
