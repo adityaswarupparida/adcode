@@ -205,3 +205,16 @@ test("grep count_only option returns per-file match counts", async () => {
   expect(countedTs.output).toContain("b.ts: 1")
   expect(countedTs.output).not.toContain("c.md")
 })
+
+test("grep files_only option returns unique matching file paths without line content", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "a.ts"), "const x = 1\nconst y = 2\nconst z = 3")
+  writeFileSync(join(root, "b.ts"), "const w = 4\nother = 5")
+  writeFileSync(join(root, "c.md"), "no matches here")
+
+  const filesOnly = await grep.run({ pattern: "const", files_only: true }, ctx(root))
+  const lines = filesOnly.output.split("\n").sort()
+  expect(lines).toEqual(["a.ts", "b.ts"])
+  expect(filesOnly.output).not.toContain("const")
+  expect(filesOnly.output).not.toContain(": 3")
+})
