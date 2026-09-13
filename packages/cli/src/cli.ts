@@ -129,6 +129,20 @@ async function main() {
       continue
     }
 
+    if (trimmed === "/help") {
+      const commands: [string, string][] = [
+        ["/help", "show this help"],
+        ["/clear", "clear the context and start a new session"],
+        ["/compact", "fold the history into a summary"],
+        ["/exit", "exit"],
+      ]
+      console.log("")
+      for (const [name, description] of commands) 
+        console.log(`  ${cyan(name.padEnd(10))} ${dim(description)}`)
+      console.log("")
+      continue
+    }
+
     // Create the session lazily so its title is the first thing the user asked.
     if (!session_id) session_id = await store.create_session({ title: input.slice(0, 60), cwd })
     // Persist the user turn so replay (and any compaction during it) sees it.
