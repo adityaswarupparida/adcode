@@ -267,6 +267,10 @@ function contextTokens(summary: Summary | null, messages: Message[]): number {
   return estimateTokens(summary ? [renderSummary(summary), ...messages] : messages)
 }
 
+function textLength(message: Message): number {
+  return message.content.reduce((total, block) => (block.type === "text" ? total + block.text.length : total), 0)
+}
+
 function firstUserText(messages: Message[]): string {
   for (const message of messages) {
     if (message.role !== "user") continue
@@ -294,7 +298,10 @@ async function* streamAssistant(
   if (deps.instructions) prefix.push({ role: "system", content: [{ type: "text", text: deps.instructions }] })
   if (summary) prefix.push(renderSummary(summary))
   const request = { messages: [...prefix, ...messages], tools: deps.tools.map(toSchema) }
-  log({ kind: "request", messages: request.messages, tools: request.tools.map((tool) => tool.name) })
+  // Log the conversation, not the static prefix (system prompt, repo map, AGENTS.md)
+  // that repeats identically every request — note its size instead of re-dumping it.
+  const prefix_chars = prefix.reduce((total, message) => total + textLength(message), 0)
+  log({ kind: "request", messages, tools: request.tools.map((tool) => tool.name), prefix_chars })
   const started = Date.now()
   const text_parts: string[] = []
   const tool_uses: ToolUseBlock[] = []

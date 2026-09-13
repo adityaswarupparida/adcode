@@ -64,6 +64,11 @@ test("the loop logs request, response, tool, and turn_end, all tagged with the s
   expect(kinds).toContain("turn_end")
   expect(logger.records.every((record) => record.session_id === session_id)).toBe(true)
   expect(logger.records.find((record) => record.kind === "tool")?.name).toBe("edit")
+
+  // The static prefix is summarized by size, not re-dumped into every request.
+  const request = logger.records.find((record) => record.kind === "request")
+  expect(request?.prefix_chars as number).toBeGreaterThan(0)
+  expect((request?.messages as Message[]).map((message) => message.role)).not.toContain("system")
 })
 
 test("createFileLogger writes one timestamped JSON object per line", () => {
