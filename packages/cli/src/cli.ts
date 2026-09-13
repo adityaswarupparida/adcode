@@ -69,7 +69,7 @@ async function main() {
   const spinner = createSpinner()
 
   const config = await loadModelsConfig()
-  const model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
+  let model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
   // A configured model uses its settings; any other name is an ad-hoc Ollama model.
   const provider = config.models[model] ? resolveProvider(config, model) : createOllamaProvider({ model })
 
@@ -139,6 +139,7 @@ async function main() {
         ["/help", "show this help"],
         ["/clear", "clear the context and start a new session"],
         ["/compact", "fold the history into a summary"],
+        ["/model", "list models, or /model <name> to switch"],
         ["/sessions", "list recent sessions"],
         ["/resume", "resume a previous session"],
         ["/exit", "exit"],
@@ -147,6 +148,26 @@ async function main() {
       for (const [name, description] of commands)
         console.log(`  ${cyan(name.padEnd(10))} ${dim(description)}`)
       console.log("")
+      continue
+    }
+
+    if (trimmed === "/model" || trimmed.startsWith("/model ")) {
+      const name = trimmed.slice("/model".length).trim()
+      if (!name) {
+        listModels(config, model)
+        continue
+      }
+      // Same config-vs-ad-hoc resolution as startup.
+      const next = config.models[name] ? resolveProvider(config, name) : createOllamaProvider({ model: name })
+      const check = await next.preflight?.()
+      if (check && !check.ok) {
+        console.log(red(check.message))
+        continue
+      }
+      deps.provider = next
+      model = name
+      const win = next.context_size ? ` · ${Math.round(next.context_size / 1024)}K ctx` : ""
+      console.log(dim(`switched to ${model}${win}`))
       continue
     }
 
@@ -273,6 +294,20 @@ async function askLine(rl: Interface): Promise<string | null> {
   } catch {
     return null
   }
+}
+
+// Print the configured models grouped under their provider, marking the current one.
+function listModels(config: ModelsConfig, current: string) {
+  const byProvider = new Map<string, string[]>()
+  for (const [name, model] of Object.entries(config.models)) {
+    byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), name])
+  }
+  console.log("")
+  for (const [provider, names] of byProvider) {
+    console.log(dim(provider))
+    for (const name of names.sort()) console.log(name === current ? cyan(`  ● ${name}`) : dim(`    ${name}`))
+  }
+  console.log("")
 }
 
 // Newest first, numbered for selection; returns the list so a caller can resolve
