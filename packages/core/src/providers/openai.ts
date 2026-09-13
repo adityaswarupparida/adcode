@@ -14,12 +14,19 @@ export type OpenAIConfig = {
   api_key: string | undefined
   host?: string
   context_size?: number
+  // Cap on output tokens per response. Some backends default this to the model's
+  // full window, which a free tier can't afford (a 429/credit error); set it to
+  // fit the budget.
+  max_tokens?: number
 }
 
 const DEFAULT_HOST = "https://api.openai.com/v1"
 
 // A safe default window, raised or lowered per model in models.json.
 export const OPENAI_DEFAULT_CONTEXT_SIZE = 131_072
+
+// How many times to retry a transient failure before surfacing it.
+const MAX_RETRIES = 2
 
 export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
   const host = config.host ?? DEFAULT_HOST
@@ -40,28 +47,44 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
         return
       }
 
-      const response = await fetch(`${host}/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${api_key}` },
-        body: JSON.stringify({
-          model: config.model,
-          messages: toOpenAIMessages(request.messages),
-          ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
-          stream: true,
-        }),
-        signal,
-      }).catch((error) => error as Error)
+      const headers = { "content-type": "application/json", authorization: `Bearer ${api_key}` }
+      const body = JSON.stringify({
+        model: config.model,
+        messages: toOpenAIMessages(request.messages),
+        ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
+        ...(config.max_tokens ? { max_tokens: config.max_tokens } : {}),
+        stream: true,
+      })
 
-      if (response instanceof Error) {
-        yield { type: "error", kind: "connection", message: `cannot reach the API: ${response.message}` }
+      // Retry a rate limit (429), a server error (5xx), or a dropped connection a
+      // few times before giving up — none has streamed yet, so a retry is safe.
+      for (let attempt = 0; ; attempt++) {
+        if (signal.aborted) return
+        const response = await fetch(`${host}/chat/completions`, { method: "POST", headers, body, signal }).catch(
+          (error) => error as Error,
+        )
+
+        if (response instanceof Error) {
+          if (attempt < MAX_RETRIES && !signal.aborted) {
+            await sleep(backoffMs(attempt), signal)
+            continue
+          }
+          yield { type: "error", kind: "connection", message: `cannot reach the API: ${response.message}` }
+          return
+        }
+        if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
+          response.body?.cancel()
+          await sleep(retryAfterMs(response) ?? backoffMs(attempt), signal)
+          continue
+        }
+        if (!response.ok || !response.body) {
+          yield { type: "error", kind: errorKind(response.status), message: await describeError(response) }
+          return
+        }
+
+        yield* parseStream(response.body, signal)
         return
       }
-      if (!response.ok || !response.body) {
-        yield { type: "error", kind: errorKind(response.status), message: await describeError(response) }
-        return
-      }
-
-      yield* parseStream(response.body, signal)
     },
   }
 }
@@ -214,6 +237,27 @@ async function checkKey(host: string, api_key: string | undefined): Promise<Pref
 
 function errorKind(status: number): "connection" | "unknown" {
   return status >= 500 ? "connection" : "unknown"
+}
+
+// Wait `ms`, resolving early if the turn is aborted so a retry backoff can't
+// outlive an interrupt.
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted || ms <= 0) return resolve()
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener("abort", () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+}
+
+// Honor a Retry-After header (seconds), capped, when the server sends one.
+function retryAfterMs(response: Response): number | undefined {
+  const seconds = Number(response.headers.get("retry-after"))
+  return Number.isFinite(seconds) ? Math.min(seconds, 30) * 1000 : undefined
+}
+
+// Exponential backoff between retries: 1s, 2s, …, capped.
+function backoffMs(attempt: number): number {
+  return Math.min(1000 * 2 ** attempt, 8000)
 }
 
 // Surface the server's own error text instead of a bare status code.

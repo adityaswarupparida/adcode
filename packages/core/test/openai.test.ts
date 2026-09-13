@@ -31,6 +31,18 @@ async function collect(messages: Message[]): Promise<ProviderEvent[]> {
   return events
 }
 
+// Play back one response per call, so a test can script a failure then a success.
+function stubFetchSequence(steps: (() => Response | Error)[]) {
+  let index = 0
+  globalThis.fetch = (async () => {
+    const step = steps[Math.min(index++, steps.length - 1)]!()
+    if (step instanceof Error) throw step
+    return step
+  }) as unknown as typeof fetch
+}
+
+const OK_STREAM = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+
 const user: Message = { role: "user", content: [{ type: "text", text: "find the bug" }] }
 
 test("a text and reasoning stream becomes text and thinking events", async () => {
@@ -60,6 +72,32 @@ test("tool-call argument fragments are accumulated into one parsed call", async 
     input: { pattern: "x" },
   })
   expect(events.at(-1)).toEqual({ type: "done", stop_reason: "tool_use" })
+})
+
+test("max_tokens is sent only when configured", async () => {
+  const bare = stubFetch("data: [DONE]\n\n")
+  await collect([user])
+  expect(bare.body().max_tokens).toBeUndefined()
+
+  const capped = stubFetch("data: [DONE]\n\n")
+  const provider = createOpenAIProvider({ model: "m", api_key: "test-key", max_tokens: 4096 })
+  for await (const _event of provider.stream({ messages: [user], tools: [] }, signal));
+  expect(capped.body().max_tokens).toBe(4096)
+})
+
+test("a 429 is retried and then succeeds", async () => {
+  stubFetchSequence([
+    () => new Response("rate limited", { status: 429, headers: { "retry-after": "0" } }),
+    () => new Response(OK_STREAM, { status: 200 }),
+  ])
+  const events = await collect([user])
+  expect(events.find((event) => event.type === "text")).toEqual({ type: "text", text: "ok" })
+})
+
+test("a persistent 429 surfaces an error after retries", async () => {
+  stubFetchSequence([() => new Response("rate limited", { status: 429, headers: { "retry-after": "0" } })])
+  const events = await collect([user])
+  expect(events.at(-1)?.type).toBe("error")
 })
 
 test("messages map to OpenAI shape: tool results become tool messages", async () => {

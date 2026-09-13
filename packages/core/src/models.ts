@@ -24,11 +24,13 @@ const ProviderEntry = z.discriminatedUnion("type", [
   }),
 ])
 
-// A model: which named provider runs it, the backend's model id, and its window.
+// A model: which named provider runs it, the backend's model id, its window, and
+// an optional cap on output tokens per response (needed on some free tiers).
 const ModelEntry = z.object({
   provider: z.string(),
   model: z.string(),
   context_size: z.number().int().positive().optional(),
+  max_tokens: z.number().int().positive().optional(),
 })
 
 export const ModelsConfig = z
@@ -73,6 +75,7 @@ export function resolveProvider(config: ModelsConfig, name = config.default): Mo
       api_key: process.env[provider.api_key_env ?? "OPENAI_API_KEY"],
       host: provider.host,
       context_size: model.context_size,
+      max_tokens: model.max_tokens,
     })
   }
   return createOllamaProvider({
