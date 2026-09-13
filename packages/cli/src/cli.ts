@@ -21,6 +21,8 @@ import {
   replayContext,
   compact,
   contextBudget,
+  estimateTokens,
+  renderSummary,
   COMPACTION_EVENT,
   bash,
   read,
@@ -46,11 +48,15 @@ function createSpinner() {
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
   let timer: ReturnType<typeof setInterval> | undefined
   let frame = 0
+  let started = 0
   return {
     start() {
       if (timer || !process.stdout.isTTY) return
+      started = Date.now()
       timer = setInterval(() => {
-        process.stdout.write(`\r\x1b[2K${cyan(frames[frame++ % frames.length] ?? "")} ${dim("thinking…")}`)
+        const elapsed = Math.floor((Date.now() - started) / 1000)
+        const clock = elapsed > 0 ? ` ${elapsed}s` : ""
+        process.stdout.write(`\r\x1b[2K${cyan(frames[frame++ % frames.length] ?? "")} ${dim(`thinking…${clock}`)}`)
       }, 80)
     },
     stop() {
@@ -115,6 +121,7 @@ async function main() {
   if (resumed) console.log(dim(`resumed "${resumed.title}" (${messages.length} messages)`))
 
   while (true) {
+    console.log(statusLine(model, summary, messages, deps.provider.context_size))
     const input = await askLine(rl)
     if (input === null) break
     const trimmed = input.trim()
@@ -398,6 +405,14 @@ function preview(output: string, is_error: boolean) {
 
 function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : `${tokens}`
+}
+
+// A one-line status shown before each prompt: the active model and how full the
+// context is against the model's window.
+function statusLine(model: string, summary: Summary | null, messages: Message[], window?: number): string {
+  const used = estimateTokens(summary ? [renderSummary(summary), ...messages] : messages)
+  if (!window) return dim(`${model} · ${formatTokens(used)} tokens`)
+  return dim(`${model} · ${formatTokens(used)}/${Math.round(window / 1024)}K ctx (${Math.round((used / window) * 100)}%)`)
 }
 
 function formatDuration(ms: number): string {
