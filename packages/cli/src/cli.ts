@@ -296,7 +296,7 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
         break
       case "turn_end":
         process.stdout.write("\n")
-        console.log(dim(`  ${(event.duration_ms / 1000).toFixed(1)}s · ${formatTokens(event.tokens)} tokens`))
+        console.log(dim(`  ${formatDuration(event.duration_ms)} · ${formatTokens(event.tokens)} tokens`))
         line_clean = true
         break
       default:
@@ -319,6 +319,12 @@ function preview(output: string, is_error: boolean) {
 
 function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : `${tokens}`
+}
+
+function formatDuration(ms: number): string {
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
 main()
