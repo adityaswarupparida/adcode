@@ -205,8 +205,20 @@ async function main() {
     const onInterrupt = () => controller.abort()
     rl.once("SIGINT", onInterrupt)
 
-    const result = await render(run({ session_id, messages, summary, deps, signal: controller.signal }), spinner)
-    rl.off("SIGINT", onInterrupt)
+    let result: TurnResult
+    try {
+      result = await render(run({ session_id, messages, summary, deps, signal: controller.signal }), spinner)
+    } catch (error) {
+      // A stray throw (e.g. an abort during compaction) must not crash the REPL.
+      spinner.stop()
+      if (controller.signal.aborted) result = { reason: "aborted" }
+      else {
+        console.log(red(`\n✗ ${error instanceof Error ? error.message : String(error)}`))
+        result = { reason: "error", error: "unknown" }
+      }
+    } finally {
+      rl.off("SIGINT", onInterrupt)
+    }
 
     // Carry forward exactly what the store recorded for the turn, including any
     // compaction boundary written during it.

@@ -116,7 +116,17 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     // Keep the working set under the trigger before spending a request on it.
     yield* maybeCompact(deps, params.session_id, state, signal)
 
-    const streamed = yield* streamAssistant(deps, state.summary, state.messages, signal, log)
+    let streamed: StreamResult
+    try {
+      streamed = yield* streamAssistant(deps, state.summary, state.messages, signal, log)
+    } catch (error) {
+      // Ctrl-C aborts the in-flight stream, which throws AbortError. Catch it so an
+      // interrupt ends the turn cleanly instead of crashing the process.
+      if (signal.aborted) return yield* end(deps, params.session_id, { reason: "aborted" }, state)
+      const message = error instanceof Error ? error.message : String(error)
+      yield { type: "error", kind: "unknown", message }
+      return yield* end(deps, params.session_id, { reason: "error", error: "unknown" }, state)
+    }
 
     // Recoverable overflow: force a compaction and retry once before failing.
     if (streamed.error === "context_exceeded") {
@@ -266,6 +276,8 @@ function firstUserText(messages: Message[]): string {
   return ""
 }
 
+type StreamResult = { content: Message["content"]; error: string | undefined; message: string | undefined }
+
 // Consume the provider stream into accumulated content, surfacing the first
 // recoverable error rather than throwing it up the loop. The summary, when one
 // exists, leads the request as the compacted stand-in for older turns.
@@ -275,7 +287,7 @@ async function* streamAssistant(
   messages: Message[],
   signal: AbortSignal,
   log: (record: LogRecord) => void,
-) {
+): AsyncGenerator<EngineEvent, StreamResult> {
   const system = `${deps.system_prompt ?? SYSTEM_PROMPT}\n\nWorking directory: ${deps.cwd}`
   const prefix: Message[] = [{ role: "system", content: [{ type: "text", text: system }] }]
   if (deps.repo_map) prefix.push({ role: "system", content: [{ type: "text", text: deps.repo_map }] })
