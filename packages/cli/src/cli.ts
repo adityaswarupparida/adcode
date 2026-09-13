@@ -134,12 +134,29 @@ async function main() {
         ["/help", "show this help"],
         ["/clear", "clear the context and start a new session"],
         ["/compact", "fold the history into a summary"],
+        ["/sessions", "list recent sessions"],
+        ["/resume", "resume a previous session"],
         ["/exit", "exit"],
       ]
       console.log("")
-      for (const [name, description] of commands) 
+      for (const [name, description] of commands)
         console.log(`  ${cyan(name.padEnd(10))} ${dim(description)}`)
       console.log("")
+      continue
+    }
+
+    if (trimmed === "/sessions") {
+      await listRecentSessions(store)
+      continue
+    }
+
+    if (trimmed === "/resume") {
+      const picked = await pickSession(rl, store)
+      if (picked) {
+        session_id = picked.id
+        ;({ messages, summary } = replayContext(await store.read_events(picked.id)))
+        console.log(dim(`resumed "${picked.title}" (${messages.length} messages)`))
+      }
       continue
     }
 
@@ -253,14 +270,22 @@ async function askLine(rl: Interface): Promise<string | null> {
   }
 }
 
-async function pickSession(rl: Interface, store: SessionStore): Promise<SessionMeta | undefined> {
+// Newest first, numbered for selection; returns the list so a caller can resolve
+// a picked number against it.
+async function listRecentSessions(store: SessionStore): Promise<SessionMeta[]> {
   const sessions = (await store.list_sessions()).slice(0, 10)
   if (sessions.length === 0) {
-    console.log(dim("no sessions to resume"))
-    return undefined
+    console.log(dim("no sessions yet"))
+    return []
   }
   console.log(dim("recent sessions:"))
   sessions.forEach((session, index) => console.log(dim(`  ${index + 1}. ${session.title}`)))
+  return sessions
+}
+
+async function pickSession(rl: Interface, store: SessionStore): Promise<SessionMeta | undefined> {
+  const sessions = await listRecentSessions(store)
+  if (sessions.length === 0) return undefined
   const answer = await rl.question(dim("resume which? [1] "))
   const choice = (Number.parseInt(answer.trim(), 10) || 1) - 1
   return sessions[choice] ?? sessions[0]
