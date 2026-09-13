@@ -256,6 +256,47 @@ test("a change followed by a test run is not flagged", async () => {
   expect(notices.some((notice) => notice.includes("no test or build"))).toBe(false)
 })
 
+test("an empty response nudges the model to continue instead of ending silently", async () => {
+  const notices = await noticesFrom(
+    [],
+    [
+      [{ type: "done", stop_reason: "end_turn" }],
+      [{ type: "text", text: "here is the answer" }, { type: "done", stop_reason: "end_turn" }],
+    ],
+  )
+  expect(notices.some((notice) => notice.includes("continue"))).toBe(true)
+})
+
+test("a change left unverified nudges the model to run the tests", async () => {
+  const notices = await noticesFrom(
+    [okTool("edit"), okTool("bash")],
+    [
+      [{ type: "tool_call", id: "1", name: "edit", input: {} }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "text", text: "done" }, { type: "done", stop_reason: "end_turn" }],
+      [{ type: "tool_call", id: "2", name: "bash", input: { command: "bun test" } }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "text", text: "verified" }, { type: "done", stop_reason: "end_turn" }],
+    ],
+  )
+  expect(notices.some((notice) => notice.includes("run the tests"))).toBe(true)
+})
+
+test("a model that keeps stalling is nudged only up to the cap, then the turn ends", async () => {
+  const store = createMemoryStore()
+  const session_id = await store.create_session({ title: "t", cwd: process.cwd() })
+  // The fake provider returns an empty response on every call.
+  const provider = createFakeProvider([])
+  const allowAll = createPermissionEngine(() => "allow", async () => "allow")
+  const deps = { provider, store, permission: allowAll, tools: [], cwd: process.cwd(), files: createFileState() }
+
+  const events: EngineEvent[] = []
+  const generator = run({ session_id, messages: [text("user", "go")], deps, signal: new AbortController().signal })
+  for (let step = await generator.next(); !step.done; step = await generator.next()) events.push(step.value)
+
+  const nudges = events.filter((event) => event.type === "notice" && (event as { text: string }).text.includes("continue"))
+  expect(nudges.length).toBe(3)
+  expect(events.some((event) => event.type === "turn_end")).toBe(true)
+})
+
 test("run surfaces thinking as an event but keeps it out of the message", async () => {
   const provider: ModelProvider = {
     name: "think",

@@ -46,6 +46,9 @@ const STUB_KEEP_RECENT = 6
 // turns rather than every turn, but stub eagerly once the window fills past this.
 const STUB_EVERY = 5
 const STUB_PRESSURE = 0.6
+// Cap how many times the loop nudges a stalled model to keep going, so a model
+// that keeps stopping short can't loop forever.
+const MAX_CONTINUES = 3
 
 export type RunParams = {
   session_id: string
@@ -70,6 +73,8 @@ type State = {
   // be flagged rather than trusted.
   changed_files: boolean
   ran_verification: boolean
+  // Nudges spent so far, capped by MAX_CONTINUES.
+  continues: number
 }
 
 const DEFAULT_MAX_TURNS = 20
@@ -96,6 +101,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     started: Date.now(),
     changed_files: false,
     ran_verification: false,
+    continues: 0,
   }
 
   // Tag every record with the session and current turn, so a reader can stitch the
@@ -139,7 +145,22 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     state.messages = [...state.messages, assistant]
 
     const tool_uses = assistant.content.filter(isToolUse)
-    if (tool_uses.length === 0) return yield* end(deps, params.session_id, { reason: "completed" }, state)
+    if (tool_uses.length === 0) {
+      // A blank or half-done turn isn't a real finish — nudge a stalled model to
+      // keep going rather than ending here.
+      const nudge = continuationNudge(state, assistant)
+      if (nudge && state.continues < MAX_CONTINUES) {
+        state.continues += 1
+        yield { type: "notice", text: nudge.notice }
+        const message: Message = { role: "user", content: [{ type: "text", text: nudge.prompt }] }
+        yield* commit(deps, params.session_id, message)
+        state.messages = [...state.messages, message]
+        state.turn += 1
+        state.transition = "continue"
+        continue
+      }
+      return yield* end(deps, params.session_id, { reason: "completed" }, state)
+    }
 
     // Execute tools. Consecutive concurrency-safe tools run in parallel; the
     // rest run one at a time. Every tool_use produces exactly one result
@@ -317,6 +338,29 @@ function observeChange(state: State, tool_use: ToolUseBlock, result: ToolResultB
     const command = tool_use.input.command
     if (typeof command === "string" && VERIFICATION.test(command)) state.ran_verification = true
   }
+}
+
+type Continuation = { prompt: string; notice: string }
+
+// Decide whether a turn with no tool call is genuinely finished or a stall worth
+// nudging. A change left unverified, or an empty response, is a stall; anything
+// else (the model said its piece and did no work) is treated as a real finish.
+function continuationNudge(state: State, assistant: Message): Continuation | null {
+  if (state.changed_files && !state.ran_verification) {
+    return {
+      prompt:
+        "You changed files but have not run the project's tests or build. Run them now, read the output, and fix any failures before finishing.",
+      notice: "changed files without verifying — asking the model to run the tests",
+    }
+  }
+  const has_text = assistant.content.some((block) => block.type === "text" && block.text.trim().length > 0)
+  if (!has_text) {
+    return {
+      prompt: "Continue — take the next concrete action using a tool. Do not stop until the task is complete and verified.",
+      notice: "model stopped without finishing — asking it to continue",
+    }
+  }
+  return null
 }
 
 type ResolvedTool = { events: EngineEvent[]; result: ToolResultBlock }
