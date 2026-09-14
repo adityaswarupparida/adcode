@@ -1,0 +1,14 @@
+{
+  "name": "@adcode/tui",
+  "type": "module",
+  "main": "src/index.tsx",
+  "dependencies": {
+    "@adcode/core": "workspace:*",
+    "@adcode/protocol": "workspace:*",
+    "ink": "^7.1.1",
+    "react": "^19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0"
+  }
+}

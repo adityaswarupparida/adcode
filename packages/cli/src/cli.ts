@@ -70,14 +70,11 @@ function createSpinner() {
 }
 
 async function main() {
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
   const cwd = process.cwd()
   const store = createSqliteStore(join(homedir(), ".adcode", "sessions.db"))
-  const spinner = createSpinner()
 
   const config = await loadModelsConfig()
   if (!config) {
-    rl.close()
     store.close()
     return
   }
@@ -89,7 +86,6 @@ async function main() {
   const preflight = await provider.preflight?.()
   if (preflight && !preflight.ok) {
     console.log(red(preflight.message))
-    rl.close()
     store.close()
     return
   }
@@ -100,14 +96,11 @@ async function main() {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
   const logger = createFileLogger(join(homedir(), ".adcode", "logs", `${stamp}.jsonl`))
 
-  const deps = {
+  // Everything the loop needs except the permission engine, which each renderer
+  // supplies so its prompt renders in the right place.
+  const baseDeps = {
     provider,
     store,
-    permission: createPermissionEngine(defaultPolicy, async (tool, input) => {
-      spinner.stop()
-      const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
-      return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
-    }),
     tools: [bash, read, write, edit, glob, grep, createTodoTool()],
     cwd,
     files: createFileState(),
@@ -116,14 +109,35 @@ async function main() {
     logger,
   }
 
+  // An interactive terminal gets the Ink TUI; piped / non-TTY keeps the readline
+  // renderer for scripting. The TUI is loaded lazily so it (and Ink) only load here.
+  // It prints its own banner, so the header below stays on the non-TTY path.
+  if (process.stdout.isTTY) {
+    const { runTui } = await import("@adcode/tui")
+    await runTui({ deps: baseDeps, policy: defaultPolicy, model, session: { id: undefined, messages: [], summary: null } })
+    store.close()
+    return
+  }
+
+  const window = provider.context_size ? ` · ${Math.round(provider.context_size / 1024)}K context` : ""
+  console.log(dim(`adcode · ${model}${window} · ${cwd}`))
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  const spinner = createSpinner()
+  const deps = {
+    ...baseDeps,
+    permission: createPermissionEngine(defaultPolicy, async (tool, input) => {
+      spinner.stop()
+      const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
+      return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
+    }),
+  }
+
   const resumed = process.argv.includes("--resume") ? await pickSession(rl, store) : undefined
   let session_id = resumed?.id
   const restored = resumed ? replayContext(await store.read_events(resumed.id)) : { summary: null, messages: [] }
   let messages: Message[] = restored.messages
   let summary: Summary | null = restored.summary
-
-  const window = provider.context_size ? ` · ${Math.round(provider.context_size / 1024)}K ctx` : ""
-  console.log(dim(`adcode · ${model}${window} · ${cwd}`))
   if (resumed) console.log(dim(`resumed "${resumed.title}" (${messages.length} messages)`))
 
   while (true) {
@@ -179,7 +193,7 @@ async function main() {
       }
       deps.provider = next
       model = name
-      const win = next.context_size ? ` · ${Math.round(next.context_size / 1024)}K ctx` : ""
+      const win = next.context_size ? ` · ${Math.round(next.context_size / 1024)}K context` : ""
       console.log(dim(`switched to ${model}${win}`))
       continue
     }
@@ -465,7 +479,7 @@ function formatTokens(tokens: number): string {
 function statusLine(model: string, summary: Summary | null, messages: Message[], window?: number): string {
   const used = estimateTokens(summary ? [renderSummary(summary), ...messages] : messages)
   if (!window) return dim(`${model} · ${formatTokens(used)} tokens`)
-  return dim(`${model} · ${formatTokens(used)}/${Math.round(window / 1024)}K ctx (${Math.round((used / window) * 100)}%)`)
+  return dim(`${model} · ${formatTokens(used)}/${Math.round(window / 1024)}K (${Math.round((used / window) * 100)}% used)`)
 }
 
 function formatDuration(ms: number): string {

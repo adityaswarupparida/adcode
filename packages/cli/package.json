@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@adcode/core": "workspace:*",
-    "@adcode/protocol": "workspace:*"
+    "@adcode/protocol": "workspace:*",
+    "@adcode/tui": "workspace:*"
   }
 }
