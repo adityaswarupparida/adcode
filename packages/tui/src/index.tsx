@@ -103,17 +103,22 @@ function App(params: RunTuiParams) {
       const signal = (controller.current = new AbortController()).signal
       setBusy(true)
       let acc = ""
+      let thinking = ""
       const flushText = () => {
         if (acc.trim()) push({ kind: "assistant", text: acc.trim() })
         acc = ""
-        setLive((l) => ({ ...l, text: "" }))
+        thinking = ""
+        setLive({ text: "", thinking: "" })
       }
 
       const generator = run({ session_id, messages: [...session.messages, user_message], summary: session.summary, deps, signal })
       for (let step = await generator.next(); !step.done; step = await generator.next()) {
         const event = step.value
-        if (event.type === "thinking") setLive((l) => ({ ...l, thinking: event.text }))
-        else if (event.type === "text") { acc += event.text; setLive((l) => ({ ...l, text: acc, thinking: "" })) }
+        // Thinking arrives as per-token deltas: accumulate and show the whole chain
+        // as it streams (Ink wraps it), so the start never scrolls out of view. It
+        // clears once the answer text begins.
+        if (event.type === "thinking") { thinking += event.text; setLive((l) => ({ ...l, thinking })) }
+        else if (event.type === "text") { acc += event.text; thinking = ""; setLive((l) => ({ ...l, text: acc, thinking: "" })) }
         else if (event.type === "tool_use") { flushText(); push({ kind: "tool", name: event.name, input: event.input }) }
         else if (event.type === "tool_result") push({ kind: "result", text: preview(event.output), is_error: event.is_error })
         else if (event.type === "notice") { flushText(); push({ kind: "notice", text: event.text }) }
@@ -278,9 +283,16 @@ function contextStatus(used: number, window: number | undefined): string {
   return `${formatTokens(used)} / ${Math.round(window / 1024)}K · ${Math.max(1, Math.round((used / window) * 100))}%`
 }
 
+// The first few lines of a tool's output, each clipped so one very long line can't
+// blow up the transcript. Continuation lines indent under the "↳ " marker. The
+// model receives the full output; this is only the on-screen preview.
+const PREVIEW_LINES = 3
 function preview(output: string): string {
-  const first = output.split("\n")[0] ?? ""
-  return first.length > 100 ? `${first.slice(0, 100)}…` : first
+  return output
+    .split("\n")
+    .slice(0, PREVIEW_LINES)
+    .map((line) => (line.length > 100 ? `${line.slice(0, 100)}…` : line))
+    .join("\n    ")
 }
 
 function formatTokens(tokens: number): string {
