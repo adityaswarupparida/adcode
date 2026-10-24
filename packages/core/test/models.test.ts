@@ -52,7 +52,7 @@ test("config rejects a default that names no model", () => {
 test("config rejects an unknown provider type", () => {
   const parsed = ModelsConfig.safeParse({
     default: "a",
-    providers: { x: { type: "anthropic" } },
+    providers: { x: { type: "carrier-pigeon" } },
     models: { a: { provider: "x", model: "y" } },
   })
   expect(parsed.success).toBe(false)

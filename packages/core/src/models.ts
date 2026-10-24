@@ -2,6 +2,7 @@
 // run on them. The config comes from a file, so it is validated at the boundary.
 
 import { z } from "zod"
+import { createAnthropicProvider, EFFORTS } from "./providers/anthropic"
 import { createOllamaProvider, DEFAULT_CONTEXT_SIZE } from "./providers/ollama"
 import { createOpenAIProvider } from "./providers/openai"
 import type { ModelProvider } from "./provider"
@@ -22,15 +23,21 @@ const ProviderEntry = z.discriminatedUnion("type", [
     // lands in config. Defaults to OPENAI_API_KEY.
     api_key_env: z.string().optional(),
   }),
+  z.object({
+    type: z.literal("anthropic"),
+    // As above; defaults to ANTHROPIC_API_KEY.
+    api_key_env: z.string().optional(),
+  }),
 ])
 
-// A model: which named provider runs it, the backend's model id, its window, and
-// an optional cap on output tokens per response (needed on some free tiers).
+// `max_tokens` caps output per response (some free tiers need it); `effort` applies
+// to Anthropic models only.
 const ModelEntry = z.object({
   provider: z.string(),
   model: z.string(),
   context_size: z.number().int().positive().optional(),
   max_tokens: z.number().int().positive().optional(),
+  effort: z.enum(EFFORTS).optional(),
 })
 
 export const ModelsConfig = z
@@ -76,6 +83,15 @@ export function resolveProvider(config: ModelsConfig, name = config.default): Mo
       host: provider.host,
       context_size: model.context_size,
       max_tokens: model.max_tokens,
+    })
+  }
+  if (provider.type === "anthropic") {
+    return createAnthropicProvider({
+      model: model.model,
+      api_key: process.env[provider.api_key_env ?? "ANTHROPIC_API_KEY"],
+      context_size: model.context_size,
+      max_tokens: model.max_tokens,
+      effort: model.effort,
     })
   }
   return createOllamaProvider({

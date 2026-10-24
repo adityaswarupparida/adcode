@@ -63,10 +63,12 @@ function renderTurns(turns: Message[]): string {
   return turns
     .map((message) =>
       message.content
-        .map((block) => {
-          if (block.type === "text") return `${message.role}: ${block.text}`
-          if (block.type === "tool_use") return `${message.role} calls ${block.name}(${JSON.stringify(block.input)})`
-          return `tool result: ${block.output}`
+        .flatMap((block) => {
+          if (block.type === "text") return [`${message.role}: ${block.text}`]
+          if (block.type === "tool_use") return [`${message.role} calls ${block.name}(${JSON.stringify(block.input)})`]
+          if (block.type === "tool_result") return [`tool result: ${block.output}`]
+          // Reasoning isn't part of what was said or done, so the summary leaves it out.
+          return []
         })
         .join("\n"),
     )

@@ -44,8 +44,8 @@ touching the engine.
 ## How it works
 
 The engine is a single async loop that **emits typed events** — a renderer consumes them, knowing
-nothing about the model, tools, or storage. A **provider** adapts a model backend (Ollama today) to
-a normalized event stream. **Tools** are capabilities the model can call; every call passes through
+nothing about the model, tools, or storage. A **provider** adapts a model backend (Ollama, any
+OpenAI-compatible API, or Anthropic's Messages API) to a normalized event stream. **Tools** are capabilities the model can call; every call passes through
 a **permission** gate first. A **session** is an append-only log of events, so state is rebuilt by
 replaying it.
 

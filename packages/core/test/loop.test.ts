@@ -9,7 +9,7 @@ import type { EngineEvent, TurnResult, Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
 import { run, type LoopDeps } from "../src/loop"
 import { createPermissionEngine } from "../src/permission"
-import type { ProviderEvent } from "../src/provider"
+import type { ModelProvider, ProviderEvent } from "../src/provider"
 import { createFakeProvider } from "../src/providers/fake"
 import { replayMessages } from "../src/store"
 import { createMemoryStore } from "../src/stores/memory"
@@ -85,6 +85,37 @@ function everyToolUseIsPaired(messages: Message[]) {
   const result_ids = new Set(messages.flatMap((m) => m.content.filter(isToolResult)).map((b) => b.tool_use_id))
   return use_ids.every((id) => result_ids.has(id)) && use_ids.length === result_ids.size
 }
+
+test("a thinking block is kept where it streamed and sent back on the next request", async () => {
+  const turns: ProviderEvent[][] = [
+    [
+      { type: "thinking_block", block: { type: "thinking", text: "plan", signature: "sig-1" } },
+      { type: "text", text: "Echoing" },
+      { type: "tool_call", id: "t1", name: "echo", input: { text: "hi" } },
+      { type: "done", stop_reason: "tool_use" },
+    ],
+    [{ type: "text", text: "done" }, { type: "done", stop_reason: "end_turn" }],
+  ]
+  const requests: Message[][] = []
+  const recording: ModelProvider = {
+    name: "recording",
+    supports_tools: true,
+    async *stream(request) {
+      requests.push(request.messages)
+      yield* turns.shift() ?? []
+    },
+  }
+  const store = createMemoryStore()
+  const deps = { ...makeDeps([], [echoTool], store), provider: recording }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+  const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal })
+  while (!(await generator.next()).done) {}
+
+  const assistant = replayMessages(await store.read_events(session_id)).find((message) => message.role === "assistant")
+  expect(assistant?.content.map((block) => block.type)).toEqual(["thinking", "text", "tool_use"])
+  const replayed = requests[1]!.find((message) => message.role === "assistant")
+  expect(replayed?.content[0]).toEqual({ type: "thinking", text: "plan", signature: "sig-1" })
+})
 
 test("concurrency-safe tools in one turn run in parallel", async () => {
   // Each probe only resolves once both have started, so the turn completes only

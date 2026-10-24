@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@adcode/protocol": "workspace:*",
+    "@anthropic-ai/sdk": "^1.3.0",
     "zod": "^4.4.3"
   }
 }

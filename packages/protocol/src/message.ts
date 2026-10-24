@@ -17,7 +17,14 @@ export type ToolResultBlock = {
   is_error: boolean
 }
 
-export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock
+// A model's reasoning, kept because some backends require it back: the signature
+// is opaque, and the block must return unchanged on every later request.
+export type ThinkingBlock = { type: "thinking"; text: string; signature: string }
+
+// Reasoning the backend returns encrypted. `data` is opaque and goes back as-is.
+export type RedactedThinkingBlock = { type: "redacted_thinking"; data: string }
+
+export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock | ThinkingBlock | RedactedThinkingBlock
 
 export type Message = {
   role: "system" | "user" | "assistant"

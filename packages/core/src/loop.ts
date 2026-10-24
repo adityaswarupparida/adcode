@@ -1,6 +1,6 @@
 // The agent loop.
 
-import type { EngineEvent, TurnResult, Message, ToolResultBlock, ToolUseBlock } from "@adcode/protocol"
+import type { ContentBlock, EngineEvent, TurnResult, Message, ToolResultBlock, ToolUseBlock } from "@adcode/protocol"
 import { isToolUse } from "@adcode/protocol"
 import type { ModelProvider } from "./provider"
 import type { PermissionEngine } from "./permission"
@@ -303,23 +303,31 @@ async function* streamAssistant(
   const prefix_chars = prefix.reduce((total, message) => total + textLength(message), 0)
   log({ kind: "request", messages, tools: request.tools.map((tool) => tool.name), prefix_chars })
   const started = Date.now()
-  const text_parts: string[] = []
-  const tool_uses: ToolUseBlock[] = []
+  // Blocks are kept in the order they streamed: a backend that binds its
+  // reasoning to what preceded it rejects a reply replayed in a different order.
+  const content: ContentBlock[] = []
 
   for await (const event of deps.provider.stream(request, signal)) {
-    // Thinking is shown but not kept — it's the model's reasoning for this
-    // response, not part of the conversation the next turn replays.
+    // Streamed reasoning is display only; a finished block arrives separately
+    // when the backend needs it sent back.
     if (event.type === "thinking") {
       yield { type: "thinking", text: event.text } as EngineEvent
       continue
     }
+    if (event.type === "thinking_block") {
+      content.push(event.block)
+      continue
+    }
     if (event.type === "text") {
-      text_parts.push(event.text)
+      if (!event.text) continue
+      const last = content.at(-1)
+      if (last?.type === "text") last.text += event.text
+      else content.push({ type: "text", text: event.text })
       yield { type: "text", text: event.text } as EngineEvent
       continue
     }
     if (event.type === "tool_call") {
-      tool_uses.push({ type: "tool_use", id: event.id, name: event.name, input: event.input })
+      content.push({ type: "tool_use", id: event.id, name: event.name, input: event.input })
       yield { type: "tool_use", id: event.id, name: event.name, input: event.input } as EngineEvent
       continue
     }
@@ -330,16 +338,11 @@ async function* streamAssistant(
     // done: nothing to accumulate — stop_reason is advisory, tool presence decides the loop.
   }
 
-  const text_parts_joined = text_parts.join("")
-  const content = [
-    ...(text_parts_joined ? [{ type: "text" as const, text: text_parts_joined }] : []),
-    ...tool_uses,
-  ]
   log({
     kind: "response",
     duration_ms: Date.now() - started,
-    text: text_parts_joined,
-    tool_calls: tool_uses.map((tool_use) => tool_use.name),
+    text: content.map((block) => (block.type === "text" ? block.text : "")).join(""),
+    tool_calls: content.filter(isToolUse).map((tool_use) => tool_use.name),
   })
   return { content, error: undefined as string | undefined, message: undefined as string | undefined }
 }

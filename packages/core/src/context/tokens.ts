@@ -20,5 +20,7 @@ export function estimateTextTokens(text: string): number {
 function blockChars(block: ContentBlock): number {
   if (block.type === "text") return block.text.length
   if (block.type === "tool_use") return block.name.length + JSON.stringify(block.input).length
+  if (block.type === "thinking") return block.text.length + block.signature.length
+  if (block.type === "redacted_thinking") return block.data.length
   return block.output.length
 }

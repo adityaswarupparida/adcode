@@ -1,12 +1,16 @@
 // The model seam: adapters normalize a backend into one event stream.
 
-import type { Message } from "@adcode/protocol"
+import type { Message, RedactedThinkingBlock, ThinkingBlock } from "@adcode/protocol"
 import type { ToolSchema } from "./tool"
 
 export type ProviderErrorKind = "context_exceeded" | "connection" | "malformed" | "unknown"
 
+// `thinking` streams reasoning for display. A backend that needs reasoning sent
+// back also emits each finished `thinking_block` in stream order, so the loop
+// stores it where it appeared.
 export type ProviderEvent =
   | { type: "thinking"; text: string }
+  | { type: "thinking_block"; block: ThinkingBlock | RedactedThinkingBlock }
   | { type: "text"; text: string }
   | { type: "tool_call"; id: string; name: string; input: Record<string, unknown> }
   | { type: "done"; stop_reason: "end_turn" | "tool_use" }
