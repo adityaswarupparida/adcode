@@ -267,18 +267,20 @@ async function describeError(response: Response): Promise<string> {
   return detail ? `${response.status}: ${detail}` : `request failed (${response.status})`
 }
 
+// Compatible backends disagree on where the reason goes: OpenAI nests it in `error`,
+// others put it at the top level (NVIDIA as `detail`, some as `message`).
 function errorDetail(body: string): string | undefined {
+  let parsed: unknown
   try {
-    const parsed: unknown = JSON.parse(body)
-    if (parsed && typeof parsed === "object" && "error" in parsed) {
-      const error = (parsed as { error: unknown }).error
-      if (typeof error === "string") return error
-      if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-        return error.message
-      }
-    }
+    parsed = JSON.parse(body)
   } catch {
-    // body wasn't JSON; fall through
+    return undefined
   }
+  if (!parsed || typeof parsed !== "object") return undefined
+  const { error, detail, message } = parsed as { error?: unknown; detail?: unknown; message?: unknown }
+  if (typeof error === "string") return error
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message
+  if (typeof detail === "string") return detail
+  if (typeof message === "string") return message
   return undefined
 }

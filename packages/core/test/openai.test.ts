@@ -94,6 +94,17 @@ test("a 429 is retried and then succeeds", async () => {
   expect(events.find((event) => event.type === "text")).toEqual({ type: "text", text: "ok" })
 })
 
+test("an error's reason is surfaced whether nested in `error` or top-level in `detail`", async () => {
+  const fail = (body: unknown) => () => new Response(JSON.stringify(body), { status: 404 })
+
+  stubFetchSequence([fail({ error: { message: "model not found" } })])
+  expect((await collect([user])).at(-1)).toMatchObject({ type: "error", message: "404: model not found" })
+
+  // NVIDIA's shape.
+  stubFetchSequence([fail({ status: 404, title: "Not Found", detail: "Function 'abc': Not found for account 'xyz'" })])
+  expect((await collect([user])).at(-1)).toMatchObject({ message: "404: Function 'abc': Not found for account 'xyz'" })
+})
+
 test("a persistent 429 surfaces an error after retries", async () => {
   stubFetchSequence([() => new Response("rate limited", { status: 429, headers: { "retry-after": "0" } })])
   const events = await collect([user])

@@ -37,6 +37,7 @@ import {
 } from "@adcode/core"
 import type { Summary } from "@adcode/core"
 import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
+import { findJsonError, type JsonError } from "./json-error"
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
 const red = (text: string) => `\x1b[31m${text}\x1b[0m`
@@ -315,20 +316,37 @@ async function loadModelsConfig(): Promise<ModelsConfig | undefined> {
   const file = Bun.file(path)
   if (!(await file.exists())) return DEFAULT_MODELS_CONFIG
 
+  const text = await file.text()
   let raw: unknown
   try {
-    raw = JSON.parse(await file.text())
+    raw = JSON.parse(text)
   } catch (error) {
-    console.log(red(`invalid JSON in ${path}: ${error instanceof Error ? error.message : String(error)}`))
+    console.log(red(`invalid JSON in ${path}`))
+    const problem = findJsonError(text)
+    if (problem) printJsonError(problem)
+    else console.log(red(`  ${error instanceof Error ? error.message : String(error)}`))
     return undefined
   }
 
   const parsed = ModelsConfig.safeParse(raw)
   if (!parsed.success) {
-    console.log(red(`invalid models.json: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`))
+    console.log(red(`invalid models.json (${path})`))
+    // Name the key each problem is about; a bare "Invalid option" leaves the user hunting.
+    for (const issue of parsed.error.issues) {
+      const where = issue.path.join(".")
+      console.log(red(`  ${where ? `${where}: ` : ""}${issue.message}`))
+    }
     return undefined
   }
   return parsed.data
+}
+
+function printJsonError(problem: JsonError) {
+  const gutter = String(problem.line)
+  const caret = `${problem.source_line.slice(0, problem.column - 1).replace(/[^\t]/g, " ")}^`
+  console.log(red(`  line ${problem.line}, column ${problem.column}: ${problem.message}`))
+  console.log(`${dim(`  ${gutter} │ `)}${problem.source_line}`)
+  console.log(`${dim(`  ${" ".repeat(gutter.length)} │ `)}${red(caret)}`)
 }
 
 function flagValue(flag: string) {
