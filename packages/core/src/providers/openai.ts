@@ -1,7 +1,5 @@
-// The OpenAI adapter: talks to any OpenAI-compatible chat-completions endpoint and
-// normalizes its Server-Sent-Events stream into ProviderEvents. Tool-call parsing
-// lives here, not the loop. It defaults to OpenAI's own API; point `host` and
-// `api_key` at another compatible backend to reuse it.
+// Speaks to any OpenAI-compatible chat-completions endpoint: point `host` and
+// `api_key` at another backend to reuse it.
 
 import type { Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
@@ -9,14 +7,12 @@ import type { ModelProvider, PreflightResult, ProviderEvent, ProviderRequest } f
 
 export type OpenAIConfig = {
   model: string
-  // The API key. Read from the environment by the registry, never stored in
-  // config, so a key is never written to disk.
+  // Read from the environment, never stored in config, so no key lands on disk.
   api_key: string | undefined
   host?: string
   context_size?: number
-  // Cap on output tokens per response. Some backends default this to the model's
-  // full window, which a free tier can't afford (a 429/credit error); set it to
-  // fit the budget.
+  // Some backends default this to the model's full window, which a free tier
+  // can't afford (a 429 or credit error).
   max_tokens?: number
 }
 
@@ -25,7 +21,6 @@ const DEFAULT_HOST = "https://api.openai.com/v1"
 // A safe default window, raised or lowered per model in models.json.
 export const OPENAI_DEFAULT_CONTEXT_SIZE = 131_072
 
-// How many times to retry a transient failure before surfacing it.
 const MAX_RETRIES = 2
 
 export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
@@ -56,8 +51,7 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
         stream: true,
       })
 
-      // Retry a rate limit (429), a server error (5xx), or a dropped connection a
-      // few times before giving up — none has streamed yet, so a retry is safe.
+      // Retrying a 429, 5xx, or dropped connection is safe: nothing has streamed yet.
       for (let attempt = 0; ; attempt++) {
         if (signal.aborted) return
         const response = await fetch(`${host}/chat/completions`, { method: "POST", headers, body, signal }).catch(
@@ -89,10 +83,8 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
   }
 }
 
-// The endpoint streams Server-Sent Events: `data: {json}` lines, a blank line
-// between events, and a final `data: [DONE]`. A frame carries content and/or
-// reasoning deltas, and tool calls whose arguments arrive as string fragments
-// across frames, keyed by index — so they are accumulated and parsed once at the end.
+// Tool-call arguments arrive as string fragments across frames, keyed by index, so
+// they are accumulated and parsed once at the end.
 async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<ProviderEvent> {
   const decoder = new TextDecoder()
   let buffer = ""
@@ -150,8 +142,7 @@ type StreamFrame = {
   }[]
 }
 
-// Merge one streamed tool-call fragment into the accumulator at its index: the id
-// and name arrive once, the arguments as a growing string.
+// The id and name arrive once; the arguments arrive as a growing string.
 function accumulate(calls: ToolCallParts[], fragment: ToolCallFragment) {
   const slot = (calls[fragment.index] ??= { arguments: "" })
   if (fragment.id) slot.id = fragment.id
@@ -222,9 +213,8 @@ function toOpenAITools(tools: ProviderRequest["tools"]) {
   }))
 }
 
-// Verify the key is present and accepted before the first turn, so a missing or
-// bad key fails at the door rather than mid-conversation. A reachable server that
-// answers anything but 401 is treated as usable.
+// A missing or rejected key fails before the first turn; anything but a 401 from a
+// reachable server counts as usable.
 async function checkKey(host: string, api_key: string | undefined): Promise<PreflightResult> {
   if (!api_key) return { ok: false, message: "the API key is not set" }
   const response = await fetch(`${host}/models`, { headers: { authorization: `Bearer ${api_key}` } }).catch(
@@ -260,7 +250,6 @@ function backoffMs(attempt: number): number {
   return Math.min(1000 * 2 ** attempt, 8000)
 }
 
-// Surface the server's own error text instead of a bare status code.
 async function describeError(response: Response): Promise<string> {
   const body = await response.text().catch(() => "")
   const detail = errorDetail(body)

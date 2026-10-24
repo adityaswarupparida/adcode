@@ -1,6 +1,5 @@
-// The Ink renderer: a minimal, flat TUI that consumes the engine's event stream.
-// It owns input and the permission prompt; the engine, loop, and tools are
-// untouched — this is a renderer, not an engine.
+// The Ink renderer. It owns input and the permission prompt; the engine, loop, and
+// tools are untouched — this is a renderer, not an engine.
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
@@ -81,7 +80,7 @@ function App(params: RunTuiParams) {
     setBlocks((prev) => [...prev, { ...block, id: nextId.current++ } as Block])
   }, [])
 
-  // The permission asker: surface the request, then wait for the keypress answer.
+  // The promise resolves from useInput, on the next keypress.
   const asker = useCallback(
     (tool: Tool, toolInput: Record<string, unknown>) =>
       new Promise<"allow" | "deny">((resolve) => setPending({ tool, input: toolInput, resolve })),
@@ -172,10 +171,9 @@ function App(params: RunTuiParams) {
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
   const elapsed = busy ? Math.floor((Date.now() - startedAt.current) / 1000) : 0
 
-  // Finished output — the wordmark first, then every completed block — goes to
-  // <Static>: Ink prints each item once into the terminal's own scrollback and
-  // never repaints it, so streaming can't make the history flicker. Only the small
-  // footer below (live text, status, composer) redraws per frame.
+  // <Static> prints each finished item once into the terminal's scrollback and never
+  // repaints it, so streaming can't make history flicker; only the small footer
+  // below redraws per frame.
   const history: HistoryItem[] = useMemo(() => [{ kind: "banner" }, ...blocks], [blocks])
 
   return (
@@ -212,8 +210,7 @@ function App(params: RunTuiParams) {
   )
 }
 
-// Block-letter wordmark for the banner. ~49 columns wide; the Banner guards on
-// that width.
+// ~49 columns wide; a narrower terminal gets a plain bold title instead.
 const WORDMARK = [
   " █████╗ ██████╗  ██████╗ ██████╗ ██████╗ ███████╗",
   "██╔══██╗██╔══██╗██╔════╝██╔═══██╗██╔══██╗██╔════╝",
@@ -223,8 +220,7 @@ const WORDMARK = [
   "╚═╝  ╚═╝╚═════╝  ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
 ]
 
-// The welcome banner, printed once at the top of the scrollback. A narrow terminal
-// falls back to a plain bold title instead of the wide wordmark.
+// The welcome banner, printed once at the top of the scrollback.
 function Banner({ cols }: { cols: number }) {
   if (cols < WORDMARK[0]!.length) {
     return (

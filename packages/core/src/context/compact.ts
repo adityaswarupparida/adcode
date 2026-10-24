@@ -30,10 +30,8 @@ export async function compact(
   return { summary: { pinned, body }, messages: kept }
 }
 
-// The index where the kept recent tail begins: the largest suffix whose tokens
-// stay under recent_cap, snapped forward past any leading tool_result so the tail
-// never starts with a result whose tool_use fell into the old turns (which would
-// break pairing).
+// The largest suffix under recent_cap, moved past any leading tool_result so the
+// kept tail never starts with a result whose tool_use was folded away.
 function cutPoint(messages: Message[], recent_cap: number): number {
   let tokens = 0
   let cut = messages.length

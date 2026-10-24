@@ -12,11 +12,7 @@ const TodoItem = z.object({
 
 const MARKER = { pending: "[ ]", in_progress: "[~]", done: "[x]" } as const
 
-/**
- * Create a fresh todo tool bound to its own list. Give each session its own
- * instance so one conversation's plan never leaks into another; the list lives
- * for the life of the instance.
- */
+// Give each session its own instance, so one conversation's plan never leaks into another.
 export function createTodoTool(): Tool {
   let items: z.infer<typeof TodoItem>[] = []
   return defineTool({

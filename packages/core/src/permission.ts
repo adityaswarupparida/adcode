@@ -1,6 +1,5 @@
-// The permission gate. Every tool call passes through check() before it runs.
-// The `ask` verdict is resolved by an injected asker, so the engine never
-// touches a terminal.
+// Every tool call passes through check() before it runs. `ask` is resolved by an
+// injected asker, so the engine never touches a terminal.
 
 import type { Tool } from "./tool"
 
@@ -15,7 +14,6 @@ export type PermissionEngine = {
   check(tool: Tool, input: Record<string, unknown>): Promise<Decision>
 }
 
-// Read-only tools run without asking; everything else prompts.
 export const defaultPolicy: PermissionPolicy = (tool) => (tool.read_only ? "allow" : "ask")
 
 export function createPermissionEngine(policy: PermissionPolicy, ask: PermissionAsker): PermissionEngine {

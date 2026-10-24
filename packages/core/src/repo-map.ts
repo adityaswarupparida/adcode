@@ -1,7 +1,6 @@
-// A shallow map of the repository — its directory tree — built once at startup and
-// sent as fixed grounding, so the agent lands oriented instead of exploring the
-// whole repo to find its bearings. It rides in every request, so it is capped and
-// skips generated and vendored directories.
+// A shallow directory tree sent with every request, so the agent starts oriented
+// instead of exploring. Because it rides in every request, it is capped and skips
+// generated and vendored directories.
 
 const IGNORED = new Set([
   "node_modules",
@@ -19,10 +18,8 @@ const IGNORED = new Set([
 const MAX_ENTRIES = 200
 
 /**
- * Build a compact directory tree of `cwd` for the agent's opening context, or
- * undefined when the directory has no listable files. Caps at `max_entries` files
- * so a large repo can't blow the fixed overhead; the tree is then partial and says
- * so, which is honest grounding rather than a guarantee of completeness.
+ * Undefined when `cwd` has nothing to list. Past `max_entries` the tree is partial
+ * and says so, so a large repo can't blow the fixed overhead.
  */
 export async function buildRepoMap(cwd: string, max_entries = MAX_ENTRIES): Promise<string | undefined> {
   const paths: string[] = []

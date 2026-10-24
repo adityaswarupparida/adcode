@@ -30,7 +30,8 @@ language skills (`.claude/skills/typescript`, `.claude/skills/go`) settle style.
 (no cryptic abbreviations), and never refers to our roadmap or phases.
 
 **Comments: 1–3 lines, and only when the why is non-obvious** — an invariant, a gotcha, or a
-tradeoff. Delete any comment that just restates the code.
+tradeoff. Delete any comment that just restates the code, but keep one that reveals what the name
+hides — units, limits, side effects, no-op cases.
 
 **Always re-read `CONVENTIONS.md` and check the changed code against it after a development or build task
 is done, before handing off.** A green build is not the bar; readable, convention-following code is.

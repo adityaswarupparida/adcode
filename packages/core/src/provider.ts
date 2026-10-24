@@ -24,18 +24,13 @@ export type ProviderRequest = {
 export type PreflightResult = { ok: true } | { ok: false; message: string }
 
 /**
- * A model backend, normalized to one event stream so the loop stays
- * backend-agnostic. Parsing a backend's tool calls — including a model that
- * emits a call as plain text — belongs in the adapter, not the loop.
- *
- * `preflight` is an optional startup check: a provider that can tell whether its
- * model is usable reports it here, so a bad model fails before the first turn.
+ * A model backend. Parsing its tool calls (even ones emitted as plain text) belongs
+ * in the adapter, not the loop; `preflight` lets a bad model fail before the first turn.
  */
 export type ModelProvider = {
   name: string
   supports_tools: boolean
-  // The usable context window in tokens, when the backend has a fixed one. The
-  // engine sizes its context budget against this rather than guessing.
+  // The engine sizes its context budget against this; unset turns compaction off.
   context_size?: number
   stream(request: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>
   preflight?(): Promise<PreflightResult>

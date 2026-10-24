@@ -1,15 +1,10 @@
-// Confine a tool-supplied path to the working directory.
-
 import { existsSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 
 /**
- * Resolve `input` against `root` and return the absolute, symlink-resolved path
- * when it stays inside `root`, or undefined when it escapes — via `..`, an
- * absolute path, or a symlink pointing outside.
- *
- * SAFETY: symlinks in the existing part of the path are resolved before the
- * containment check, so a link inside the root cannot redirect outside it.
+ * The absolute, symlink-resolved path when `input` stays inside `root`; undefined
+ * when it escapes (via `..`, an absolute path, or a symlink). SAFETY: existing
+ * symlinks resolve before the containment check, so a link can't redirect outside.
  */
 export function confine(root: string, input: string): string | undefined {
   const rootReal = realpathSync(root)

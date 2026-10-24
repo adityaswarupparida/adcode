@@ -1,6 +1,3 @@
-// The bash tool. Runs a command in the working directory, bounded by a timeout
-// and an output cap.
-
 import { z } from "zod"
 import { defineTool } from "../tool"
 
@@ -14,7 +11,6 @@ export const bash = defineTool({
   read_only: false,
   concurrency_safe: false,
   async run(input, ctx) {
-    // Abort on either the caller's interrupt or the timeout, whichever fires first.
     const timeout = AbortSignal.timeout(TIMEOUT_MS)
     const proc = Bun.spawn(["bash", "-c", input.command], {
       cwd: ctx.cwd,

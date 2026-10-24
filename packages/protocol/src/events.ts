@@ -1,12 +1,10 @@
-// The events the engine emits as a turn runs.
-
 import type { Message } from "./message"
 
 export type TurnReason = "completed" | "aborted" | "max_turns" | "error"
 
 /**
- * A typed event emitted by the engine. A renderer consumes these to display a
- * turn without knowing anything about providers, tools, or storage.
+ * What the engine emits as a turn runs. A renderer displays a turn from these
+ * alone, knowing nothing about providers, tools, or storage.
  */
 export type EngineEvent =
   | { type: "turn_start"; turn: number }

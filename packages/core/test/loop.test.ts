@@ -1,7 +1,6 @@
-// Loop invariants, driven against a fake provider and an in-memory store: on a
-// tool call, an interrupt mid-tool, and a context-exceeded error, every tool_use
-// must end paired, the session must replay to a valid state, and nothing may
-// throw past the loop.
+// Loop invariants: on a tool call, an interrupt mid-tool, or a context-exceeded
+// error, every tool_use ends paired, the session replays to a valid state, and
+// nothing throws past the loop.
 
 import { test, expect } from "bun:test"
 import { z } from "zod"
@@ -168,7 +167,6 @@ test("interrupt mid-tool still pairs the tool_use and replays valid", async () =
     [{ type: "tool_call", id: "t1", name: "block", input: {} }, { type: "done", stop_reason: "tool_use" }],
   ]
 
-  // Abort as soon as the tool signals it has started executing.
   started.promise.then(() => controller.abort())
   const { result, stored } = await drive(turns, [blockingTool(started)], controller.signal)
 

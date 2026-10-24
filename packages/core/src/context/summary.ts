@@ -13,7 +13,6 @@ export type Summary = {
 
 const SUMMARY_TAG = "[conversation summary — the turns before this were compacted]"
 
-// Render the summary as a single system message: the pinned task, then sections.
 export function renderSummary(summary: Summary): Message {
   const pinned = summary.pinned ? `TASK: ${summary.pinned}\n\n` : ""
   return { role: "system", content: [{ type: "text", text: `${SUMMARY_TAG}\n${pinned}${summary.body}` }] }

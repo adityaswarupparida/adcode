@@ -1,6 +1,3 @@
-// The Ollama adapter: talks to the local /api/chat streaming endpoint and
-// normalizes it into ProviderEvents. Tool-call parsing lives here, not the loop.
-
 import { z } from "zod"
 import type { Message } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
@@ -62,8 +59,7 @@ export function createOllamaProvider(config: OllamaConfig): ModelProvider {
   }
 }
 
-// Ollama streams newline-delimited JSON objects. Each may carry a content delta
-// and/or tool_calls; the final one has done: true.
+// Newline-delimited JSON; the final object has done: true.
 async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<ProviderEvent> {
   const decoder = new TextDecoder()
   let buffer = ""
@@ -150,8 +146,8 @@ function toOllamaTools(tools: ProviderRequest["tools"]) {
 
 const TagsResponse = z.object({ models: z.array(z.object({ name: z.string() })) })
 
-// Confirm the model is pulled via Ollama's tag list. An unreachable server
-// fails; an unparseable response is allowed, letting the turn surface any error.
+// An unreachable server fails; an unparseable tag list passes, letting the turn
+// surface any real error.
 async function checkModelPulled(host: string, model: string): Promise<PreflightResult> {
   const response = await fetch(`${host}/api/tags`).catch((error) => error as Error)
   if (response instanceof Error) return { ok: false, message: `cannot reach ollama at ${host}` }

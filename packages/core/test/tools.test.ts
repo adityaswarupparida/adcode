@@ -199,7 +199,6 @@ test("grep count_only option returns per-file match counts", async () => {
   expect(counted.output).toContain("b.ts: 1")
   expect(counted.output).not.toContain("c.md")
 
-  // count_only with glob filter
   const countedTs = await grep.run({ pattern: "const", count_only: true, glob: "*.ts" }, ctx(root))
   expect(countedTs.output).toContain("a.ts: 3")
   expect(countedTs.output).toContain("b.ts: 1")

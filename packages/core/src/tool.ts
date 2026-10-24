@@ -1,5 +1,3 @@
-// The tool contract and helpers for defining and working with tools.
-
 import { z } from "zod"
 import type { FileState } from "./file-state"
 
@@ -21,13 +19,9 @@ export type ToolResult = {
 }
 
 /**
- * A capability the model can invoke.
- *
- * `read_only` lets the permission layer skip the prompt; `concurrency_safe` lets
- * the scheduler run it in parallel. Both default to the cautious answer when a
- * tool cannot guarantee otherwise. `input` validates the model's arguments; `run`
- * receives the parsed value and may throw — the caller turns that into an error
- * result.
+ * A capability the model can invoke. `read_only` skips the permission prompt and
+ * `concurrency_safe` allows parallel runs; set either only when guaranteed. `run`
+ * may throw — the caller turns that into an error result.
  */
 export type Tool = {
   name: string
@@ -38,10 +32,7 @@ export type Tool = {
   run(input: unknown, ctx: ToolContext): Promise<ToolResult>
 }
 
-/**
- * Define a tool from a zod input schema. `run` is typed to the parsed input;
- * invalid arguments become an error result before `run` is reached.
- */
+// Invalid arguments become an error result before `run` is reached.
 export function defineTool<S extends z.ZodType>(def: {
   name: string
   description: string

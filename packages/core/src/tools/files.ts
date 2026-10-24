@@ -39,9 +39,8 @@ export const read = defineTool({
   },
 })
 
-// Prefix each line with its 1-based file line number, as `12→text`, so the model
-// can cite locations and target edits precisely. The prefix is display only — it
-// must be stripped before the text is used as an edit's old_string.
+// The `12→` prefix lets the model cite and target lines, but it is display only:
+// it must be stripped before the text is used as an edit's old_string.
 function numberLines(lines: string[], firstLine: number): string {
   const width = String(firstLine + lines.length - 1).length
   return lines.map((line, index) => `${String(firstLine + index).padStart(width)}→${line}`).join("\n")

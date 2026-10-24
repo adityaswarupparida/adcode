@@ -1,5 +1,3 @@
-// The agent loop.
-
 import type { ContentBlock, EngineEvent, TurnResult, Message, ToolResultBlock, ToolUseBlock } from "@adcode/protocol"
 import { isToolUse } from "@adcode/protocol"
 import type { ModelProvider } from "./provider"
@@ -80,12 +78,9 @@ type State = {
 const DEFAULT_MAX_TURNS = 20
 
 /**
- * Drives one user turn to completion, emitting events for what happens and
- * returning why the turn ended.
- *
- * Guarantees: every tool call receives exactly one result — on completion,
- * denial, error, or interrupt alike; cancellation aborts in-flight tools and the
- * model stream; `max_turns` caps a runaway loop.
+ * Drives one user turn to completion. Every tool call gets exactly one result — on
+ * completion, denial, error, or interrupt; cancellation aborts in-flight tools and
+ * the model stream; `max_turns` caps a runaway loop.
  */
 export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnResult> {
   const { deps, signal } = params
@@ -104,8 +99,7 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     continues: 0,
   }
 
-  // Tag every record with the session and current turn, so a reader can stitch the
-  // run together.
+  // Session and turn on every record let a reader stitch the run back together.
   const logger = deps.logger ?? noopLogger
   const log = (record: LogRecord) => logger.log({ session_id: params.session_id, turn: state.turn, ...record })
 
@@ -204,10 +198,9 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
   }
 }
 
-// The usable window is the model's context minus the fixed overhead that rides in
-// every request: the tool schemas plus all the standing text (`fixed_text` —
-// system prompt + instructions). Null when the provider reports no fixed window,
-// which turns compaction off.
+// The usable window is the context minus fixed per-request overhead (tool schemas
+// plus `fixed_text`: system prompt + instructions). Null when the provider reports
+// no fixed window, which turns compaction off.
 export function computeContextBudget(
   context_size: number | undefined,
   tools: Tool[],
@@ -282,9 +275,8 @@ function firstUserText(messages: Message[]): string {
 
 type StreamResult = { content: Message["content"]; error: string | undefined; message: string | undefined }
 
-// Consume the provider stream into accumulated content, surfacing the first
-// recoverable error rather than throwing it up the loop. The summary, when one
-// exists, leads the request as the compacted stand-in for older turns.
+// Returns the first recoverable error as a result rather than throwing it up the
+// loop. The summary, when one exists, leads the request in place of older turns.
 async function* streamAssistant(
   deps: LoopDeps,
   summary: Summary | null,

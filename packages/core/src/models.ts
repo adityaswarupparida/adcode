@@ -1,5 +1,5 @@
-// The model registry: named providers (backend connections) and the models that
-// run on them. The config comes from a file, so it is validated at the boundary.
+// The model registry. The config comes from a hand-edited file, so it is validated
+// at the boundary.
 
 import { z } from "zod"
 import { createAnthropicProvider, EFFORTS } from "./providers/anthropic"
@@ -7,9 +7,8 @@ import { createOllamaProvider, DEFAULT_CONTEXT_SIZE } from "./providers/ollama"
 import { createOpenAIProvider } from "./providers/openai"
 import type { ModelProvider } from "./provider"
 
-// A backend connection: which adapter speaks to it, where it lives, and its
-// per-adapter settings. One provider serves many models, so this lives here once
-// rather than being repeated on every model.
+// One provider serves many models, so connection settings live here once rather
+// than on every model.
 const ProviderEntry = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("ollama"),
@@ -69,7 +68,6 @@ export const DEFAULT_MODELS_CONFIG: ModelsConfig = {
   },
 }
 
-/** Build a provider for the named model, or the config's default. */
 export function resolveProvider(config: ModelsConfig, name = config.default): ModelProvider {
   const model = config.models[name]
   if (!model) throw new Error(`unknown model: ${name}`)

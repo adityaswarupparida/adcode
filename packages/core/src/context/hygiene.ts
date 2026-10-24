@@ -18,9 +18,8 @@ export function capToolOutput(output: string, max_tool_output: number): string {
   return `${head}\n…(${elided} chars elided — re-read for the rest)…\n${tail}`
 }
 
-// Replace the body of large tool results older than the recent window with a
-// one-line stub, keeping the pair intact. The agent re-reads from disk if it
-// needs the content again.
+// Stubs large tool results older than the recent window, keeping the pair intact;
+// the agent re-reads from disk if it needs the content again.
 export function stubStaleResults(messages: Message[], keep_recent: number, min_chars = 2_000): Message[] {
   const cutoff = messages.length - keep_recent
   if (cutoff <= 0) return messages

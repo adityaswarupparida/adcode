@@ -1,4 +1,3 @@
-// The conversation model: messages and content blocks.
 // tool_use and tool_result are blocks, so the loop can keep them paired.
 
 export type TextBlock = { type: "text"; text: string }

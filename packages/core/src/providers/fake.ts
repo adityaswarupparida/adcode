@@ -1,7 +1,5 @@
-// A scripted provider for tests: each call to stream() plays back the next
-// scripted turn. This is the DI seam that lets the loop be tested with no
-// network and no model — including failure paths that are hard to trigger for
-// real (context_exceeded, malformed output).
+// A scripted provider for tests: each stream() call plays back the next turn, so
+// the loop's failure paths (context_exceeded, malformed output) run without a model.
 
 import type { ModelProvider, ProviderEvent } from "../provider"
 

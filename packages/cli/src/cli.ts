@@ -1,7 +1,5 @@
-// The terminal front end: a REPL that consumes the engine's event stream. It
-// streams assistant text, prints tool calls as one-liners, and answers the
-// permission prompt on stdin. It only reads events — it never reaches into the
-// engine.
+// The terminal front end. It only reads the engine's events and answers its
+// permission prompt — it never reaches into the engine.
 
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -268,8 +266,7 @@ async function loadInstructions(cwd: string): Promise<string | undefined> {
   return text
 }
 
-// Force a compaction on demand (/compact): fold the history into the summary and
-// record the boundary, so the next turn starts from a small floor.
+// /compact: records the boundary so the next turn (and any resume) starts from the summary.
 async function runCompact(
   deps: LoopDeps,
   session_id: string | undefined,
@@ -463,8 +460,8 @@ async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Sp
 
 const MAX_DIFF_LINES = 30
 
-// Render an edit or write as a +/- diff: an edit shows old_string removed and
-// new_string added; a write has no prior content, so its content is all added.
+// An edit shows old_string removed and new_string added; a write has no prior
+// content, so its content is all added.
 function renderDiff(name: string, input: Record<string, unknown>) {
   const path = typeof input.path === "string" ? input.path : ""
   console.log(dim(`\n⏺ ${name} ${path}`))

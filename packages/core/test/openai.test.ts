@@ -1,6 +1,5 @@
-// The OpenAI-compatible adapter: SSE frames become ProviderEvents, tool-call
-// arguments that arrive in fragments are accumulated, and our content-block
-// messages map to OpenAI's shape (tool results become their own `tool` messages).
+// The OpenAI-compatible adapter: fragmented tool-call arguments are accumulated, and
+// our messages map to OpenAI's shape (tool results become their own `tool` messages).
 
 import { test, expect, afterEach } from "bun:test"
 import type { Message } from "@adcode/protocol"
@@ -13,8 +12,6 @@ afterEach(() => {
   globalThis.fetch = originalFetch
 })
 
-// Stub fetch with a canned SSE response, capturing the request body so a test can
-// assert both the parsed stream and what was sent.
 function stubFetch(sse: string): { body: () => Record<string, unknown> } {
   let sent: Record<string, unknown> = {}
   globalThis.fetch = (async (_url: string, init: { body: string }) => {

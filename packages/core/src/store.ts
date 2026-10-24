@@ -1,7 +1,5 @@
-// Session persistence behind an interface. The loop appends events and reads
-// them back; it never knows the concrete store. The event log is the source of
-// truth — session state is a projection built by replaying it, and `message`
-// events carry the full Message so replay reconstructs the conversation.
+// The event log is the source of truth: session state is rebuilt by replaying it,
+// so `message` events carry the full Message.
 
 import type { Message } from "@adcode/protocol"
 
@@ -22,8 +20,8 @@ export type StoredEvent = {
 }
 
 /**
- * Append-only session storage. An implementation is correct when replaying a
- * session's events rebuilds a valid conversation, including after a crash.
+ * Append-only session storage. Correct when replaying a session's events rebuilds
+ * a valid conversation, even after a crash.
  */
 export type SessionStore = {
   create_session(meta: Omit<SessionMeta, "id" | "created_at">): Promise<string>

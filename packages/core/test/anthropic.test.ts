@@ -1,6 +1,5 @@
-// The Anthropic adapter: Messages-API stream events become ProviderEvents, with
-// thinking blocks emitted whole and in order so they can be sent back; our
-// messages map to the API's shape, system hoisted and thinking returned unchanged.
+// The Anthropic adapter: thinking blocks come out whole and in stream order, and our
+// messages map to the API with system hoisted and thinking sent back unchanged.
 
 import { test, expect, afterEach } from "bun:test"
 import type { Message } from "@adcode/protocol"
@@ -15,8 +14,7 @@ afterEach(() => {
 
 type Sent = { url: string; headers: Headers; body: Record<string, unknown> }
 
-// Answer every request with `respond`, recording what was sent. The SDK reads
-// fetch when the client is built, so stub before creating the provider.
+// The SDK reads fetch when the client is built, so stub before creating the provider.
 function stubFetch(respond: () => Response): { last: () => Sent } {
   let last: Sent | undefined
   globalThis.fetch = (async (url: string, init: { headers: ConstructorParameters<typeof Headers>[0]; body?: string }) => {
