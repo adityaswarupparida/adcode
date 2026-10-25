@@ -257,3 +257,83 @@ test("max_turns caps a tool-calling loop that never ends", async () => {
 
   expect(step.value.reason).toBe("max_turns")
 })
+
+test("at the step limit the model is asked for an answer, and only its text is kept", async () => {
+  const turns: ProviderEvent[][] = [
+    [{ type: "tool_call", id: "1", name: "echo", input: { text: "x" } }, { type: "done", stop_reason: "tool_use" }],
+    [{ type: "text", text: "Here is what I found." }, { type: "tool_call", id: "2", name: "echo", input: {} }, { type: "done", stop_reason: "tool_use" }],
+  ]
+  const store = createMemoryStore()
+  const deps = makeDeps(turns, [echoTool], store)
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+  const events: EngineEvent[] = []
+  const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal, max_turns: 1 })
+  let step = await generator.next()
+  for (; !step.done; step = await generator.next()) events.push(step.value)
+
+  expect(step.value.reason).toBe("max_turns")
+  expect(events.some((event) => event.type === "notice" && event.text.includes("1-step limit"))).toBe(true)
+  const stored = replayMessages(await store.read_events(session_id))
+  expect(stored.at(-1)).toEqual({ role: "assistant", content: [{ type: "text", text: "Here is what I found." }] })
+  const uses = stored.flatMap((message) => message.content.filter(isToolUse))
+  const results = stored.flatMap((message) => message.content.filter(isToolResult))
+  expect(uses.map((use) => use.id)).toEqual(results.map((result) => result.tool_use_id))
+})
+
+// Plays a scripted turn per request and records every request it was sent.
+function recordingProvider(turns: ProviderEvent[][], context_size?: number) {
+  const fake = createFakeProvider(turns, { context_size })
+  const requests: Message[][] = []
+  const provider: ModelProvider = {
+    ...fake,
+    stream(request, signal) {
+      requests.push(request.messages)
+      return fake.stream(request, signal)
+    },
+  }
+  return { provider, requests }
+}
+
+async function runTurns(provider: ModelProvider, tools: Tool[], max_turns?: number) {
+  const store = createMemoryStore()
+  const deps: LoopDeps = { provider, store, permission: allowAll, tools, cwd: process.cwd(), files: createFileState() }
+  const session_id = await store.create_session({ title: "test", cwd: deps.cwd })
+  const events: EngineEvent[] = []
+  const generator = run({ session_id, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }], deps, signal: new AbortController().signal, max_turns })
+  let step = await generator.next()
+  for (; !step.done; step = await generator.next()) events.push(step.value)
+  return { events, result: step.value, stored: replayMessages(await store.read_events(session_id)) }
+}
+
+const echoCall = (text: string): ProviderEvent[] => [
+  { type: "tool_call", id: crypto.randomUUID(), name: "echo", input: { text } },
+  { type: "done", stop_reason: "tool_use" },
+]
+const answer = (text: string): ProviderEvent[] => [{ type: "text", text }, { type: "done", stop_reason: "end_turn" }]
+
+test("with no max_turns a long task runs to completion", async () => {
+  const turns = [...Array.from({ length: 40 }, (_, index) => echoCall(`step ${index}`)), answer("all done")]
+  const { result, stored } = await runTurns(createFakeProvider(turns), [echoTool])
+  expect(result.reason).toBe("completed")
+  expect(stored.at(-1)).toEqual({ role: "assistant", content: [{ type: "text", text: "all done" }] })
+})
+
+test("repeating the same call is nudged, then stopped with an answer", async () => {
+  const turns = [...Array.from({ length: 5 }, () => echoCall("same")), answer("what I have")]
+  const { events, result, stored } = await runTurns(createFakeProvider(turns), [echoTool])
+  const notices = events.flatMap((event) => (event.type === "notice" ? [event.text] : []))
+  expect(notices.some((notice) => notice.includes("try something else"))).toBe(true)
+  expect(result.reason).toBe("stuck")
+  expect(stored.at(-1)).toEqual({ role: "assistant", content: [{ type: "text", text: "what I have" }] })
+  expect(everyToolUseIsPaired(stored)).toBe(true)
+})
+
+test("old tool output is kept whole while the context has room", async () => {
+  const big = "x".repeat(5_000)
+  const turns = [...Array.from({ length: 12 }, (_, index) => echoCall(`${index}${big}`)), answer("done")]
+  const { provider, requests } = recordingProvider(turns, 1_000_000)
+  await runTurns(provider, [echoTool])
+  const outputs = requests.at(-1)!.flatMap((message) => message.content.filter(isToolResult)).map((block) => block.output)
+  expect(outputs).toHaveLength(12)
+  expect(outputs.some((output) => output.includes("[stubbed]"))).toBe(false)
+})

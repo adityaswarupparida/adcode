@@ -40,10 +40,13 @@ const MAX_TOOL_CONCURRENCY = 10
 const SYSTEM_ALLOWANCE = 512
 // Leave the most recent turns un-stubbed — they're the active working set.
 const STUB_KEEP_RECENT = 6
-// Stubbing rewrites past turns and so resets the prompt cache; batch it every few
-// turns rather than every turn, but stub eagerly once the window fills past this.
-const STUB_EVERY = 5
+// Old tool output is stubbed only once the working context passes this fraction of
+// the compaction trigger. Earlier saves nothing and sends the agent re-reading files.
 const STUB_PRESSURE = 0.6
+// The same tool calls with the same inputs, this many turns in a row, earn a nudge
+// to try something else; at the second count the loop stops and asks for an answer.
+const REPEAT_NUDGE = 3
+const REPEAT_STOP = 5
 // Cap how many times the loop nudges a stalled model to keep going, so a model
 // that keeps stopping short can't loop forever.
 const MAX_CONTINUES = 3
@@ -54,6 +57,7 @@ export type RunParams = {
   summary?: Summary | null
   deps: LoopDeps
   signal: AbortSignal
+  // Unset means no limit; set one where nobody is watching to interrupt.
   max_turns?: number
 }
 
@@ -73,18 +77,20 @@ type State = {
   ran_verification: boolean
   // Nudges spent so far, capped by MAX_CONTINUES.
   continues: number
+  // The previous turn's tool calls and how many turns in a row made exactly those.
+  last_calls: string
+  repeats: number
 }
-
-const DEFAULT_MAX_TURNS = 20
 
 /**
  * Drives one user turn to completion. Every tool call gets exactly one result — on
  * completion, denial, error, or interrupt; cancellation aborts in-flight tools and
- * the model stream; `max_turns` caps a runaway loop.
+ * the model stream. A loop repeating the same calls is stopped, and `max_turns`,
+ * when set, caps the number of turns.
  */
 export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnResult> {
   const { deps, signal } = params
-  const max_turns = params.max_turns ?? DEFAULT_MAX_TURNS
+  const max_turns = params.max_turns ?? Infinity
   const state: State = {
     messages: params.messages,
     summary: params.summary ?? null,
@@ -97,6 +103,8 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
     changed_files: false,
     ran_verification: false,
     continues: 0,
+    last_calls: "",
+    repeats: 0,
   }
 
   // Session and turn on every record let a reader stitch the run back together.
@@ -105,7 +113,10 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
 
   while (true) {
     yield { type: "turn_start", turn: state.turn }
-    if (state.turn >= max_turns) return yield* end(deps, params.session_id, { reason: "max_turns" }, state)
+    if (state.turn >= max_turns) {
+      const notice = `reached the ${max_turns}-step limit — asking for an answer from what it has so far`
+      return yield* wrapUp(deps, params.session_id, state, signal, log, "max_turns", notice)
+    }
 
     // Keep the working set under the trigger before spending a request on it.
     yield* maybeCompact(deps, params.session_id, state, signal)
@@ -193,9 +204,62 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
 
     if (signal.aborted) return yield* end(deps, params.session_id, { reason: "aborted" }, state)
 
+    const calls = tool_uses.map((tool_use) => `${tool_use.name} ${JSON.stringify(tool_use.input)}`).join("\n")
+    state.repeats = calls === state.last_calls ? state.repeats + 1 : 1
+    state.last_calls = calls
+    if (state.repeats >= REPEAT_STOP) {
+      const notice = `repeated the same tool call ${REPEAT_STOP} times — asking for an answer from what it has so far`
+      return yield* wrapUp(deps, params.session_id, state, signal, log, "stuck", notice)
+    }
+    if (state.repeats === REPEAT_NUDGE) {
+      yield { type: "notice", text: `repeated the same tool call ${REPEAT_NUDGE} times — asking the model to try something else` }
+      const nudge: Message = { role: "user", content: [{ type: "text", text: REPEAT_PROMPT }] }
+      yield* commit(deps, params.session_id, nudge)
+      state.messages = [...state.messages, nudge]
+    }
+
     state.turn += 1
     state.transition = "next_turn"
   }
+}
+
+const REPEAT_PROMPT =
+  "You have made exactly the same tool call several times in a row, and repeating it will not give a different result. Try a different approach, or answer with what you have."
+
+const WRAP_UP_PROMPT =
+  "Stop working on this now and do not call any more tools. Answer from what you have gathered so far, and say what you did not get to check."
+
+// When the loop has to stop early, ask once more for an answer from what was
+// gathered, so the user gets a result rather than a silent stop. Only the reply's
+// text is kept: a tool call made anyway can't run, and an unpaired tool_use would
+// break replay.
+async function* wrapUp(
+  deps: LoopDeps,
+  session_id: string,
+  state: State,
+  signal: AbortSignal,
+  log: (record: LogRecord) => void,
+  reason: "max_turns" | "stuck",
+  notice: string,
+) {
+  yield { type: "notice", text: notice } as EngineEvent
+  const nudge: Message = { role: "user", content: [{ type: "text", text: WRAP_UP_PROMPT }] }
+  yield* commit(deps, session_id, nudge)
+  state.messages = [...state.messages, nudge]
+
+  let content: ContentBlock[] = []
+  try {
+    content = (yield* streamAssistant(deps, state.summary, state.messages, signal, log)).content
+  } catch {
+    // An interrupt or a failed request leaves no answer; the turn still ends cleanly.
+  }
+  const text = content.filter((block) => block.type === "text")
+  if (text.length > 0) {
+    const answer: Message = { role: "assistant", content: text }
+    yield* commit(deps, session_id, answer)
+    state.messages = [...state.messages, answer]
+  }
+  return yield* end(deps, session_id, { reason }, state)
 }
 
 // The usable window is the context minus fixed per-request overhead (tool schemas
@@ -226,9 +290,7 @@ export function contextBudget(
 async function* maybeCompact(deps: LoopDeps, session_id: string, state: State, signal: AbortSignal) {
   if (!state.budget) return
   const pressured = contextTokens(state.summary, state.messages) > state.budget.trigger * STUB_PRESSURE
-  if (pressured || state.turn % STUB_EVERY === 0) {
-    state.messages = stubStaleResults(state.messages, STUB_KEEP_RECENT)
-  }
+  if (pressured) state.messages = stubStaleResults(state.messages, STUB_KEEP_RECENT)
   if (contextTokens(state.summary, state.messages) < state.budget.trigger) return
   yield* runCompaction(deps, session_id, state, state.budget, signal)
 }

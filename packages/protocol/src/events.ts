@@ -1,7 +1,8 @@
 import type { ToolDisplay } from "./display"
 import type { Message } from "./message"
 
-export type TurnReason = "completed" | "aborted" | "max_turns" | "error"
+// "stuck" means the model kept repeating the same tool calls and was stopped.
+export type TurnReason = "completed" | "aborted" | "max_turns" | "stuck" | "error"
 
 /**
  * What the engine emits as a turn runs. A renderer displays a turn from these

@@ -72,6 +72,9 @@ async function main() {
     return
   }
   const model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
+  const prompt = await headlessPrompt()
+  // Someone at the keyboard can interrupt, so only an unattended -p run gets a default cap.
+  const max_turns = Number(flagValue("--max-turns")) || (prompt === undefined ? undefined : HEADLESS_MAX_TURNS)
   const provider = providerFor(config, model)
 
   // Catch a missing model or a down server at the door, not on the first turn.
@@ -98,10 +101,10 @@ async function main() {
     model,
     provider,
     mode,
+    max_turns,
     checkpoints: await openCheckpoints(cwd),
   })
 
-  const prompt = await headlessPrompt()
   if (prompt !== undefined) {
     process.exitCode = await runHeadless(controller, prompt, process.argv.includes("--json"))
     store.close()
@@ -123,6 +126,8 @@ async function main() {
   await runRepl(controller, config)
   store.close()
 }
+
+const HEADLESS_MAX_TURNS = 100
 
 // The prompt for a headless run: `-p "task"`, or piped stdin after a bare `-p`.
 async function headlessPrompt(): Promise<string | undefined> {

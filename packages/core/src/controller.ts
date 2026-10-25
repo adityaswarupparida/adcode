@@ -22,6 +22,8 @@ export type SessionControllerParams = {
   // Already preflighted by the caller.
   provider: ModelProvider
   mode?: PermissionMode
+  // Caps model round trips per message; unset means no limit.
+  max_turns?: number
   // Without them (outside a git repo) no turn diffs are recorded.
   checkpoints?: Checkpoints
 }
@@ -153,6 +155,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
         summary: state.conversation.summary,
         deps,
         signal: abort.signal,
+        max_turns: params.max_turns,
       })
       for await (const event of turn) {
         emit(event)
