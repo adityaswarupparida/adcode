@@ -30,6 +30,7 @@ current turn without quitting. `/exit` quits.
 ```sh
 bun start --resume                          # continue the last session in this directory
 bun start --mode accept_edits               # let file edits through without asking
+bun start --thinking                        # show the model's reasoning (or toggle with /thinking)
 bun start -p "explain src/loop.ts"          # run one prompt headless and print the answer
 bun start -p "fix the test" --mode full_access --json   # every event as a line of JSON
 bun start -p "refactor x" --max-turns 30    # cap model round trips (-p defaults to 100; interactive has none)

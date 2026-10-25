@@ -32,13 +32,17 @@ export const read = defineTool({
 
     const text = await file.text()
     ctx.files.markRead(abs, statSync(abs).mtimeMs)
-    if (text === "") return { output: "(empty file)", is_error: false }
+    if (text === "") return { output: "(empty file)", is_error: false, display: { kind: "read", from: 1, lines: 0, total: 0 } }
 
     const start = input.offset ?? 0
-    const selected = text.split("\n").slice(start, input.limit ? start + input.limit : undefined)
+    const all = text.split("\n")
+    const selected = all.slice(start, input.limit ? start + input.limit : undefined)
     const numbered = numberLines(selected, start + 1)
     const output = numbered.length > MAX_OUTPUT_CHARS ? `${numbered.slice(0, MAX_OUTPUT_CHARS)}\n…[truncated]` : numbered
-    return { output, is_error: false }
+    // A trailing newline ends the last line rather than starting another.
+    const total = text.endsWith("\n") ? all.length - 1 : all.length
+    const lines = Math.max(0, Math.min(selected.length, total - start))
+    return { output, is_error: false, display: { kind: "read", from: start + 1, lines, total } }
   },
 })
 

@@ -73,6 +73,7 @@ async function main() {
   }
   const model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
   const prompt = await headlessPrompt()
+  const show_thinking = process.argv.includes("--thinking")
   // Someone at the keyboard can interrupt, so only an unattended -p run gets a default cap.
   const max_turns = Number(flagValue("--max-turns")) || (prompt === undefined ? undefined : HEADLESS_MAX_TURNS)
   const provider = providerFor(config, model)
@@ -118,12 +119,12 @@ async function main() {
       ? (await controller.listSessions()).find((session) => session.cwd === cwd)
       : undefined
     const { runTui } = await import("@adcode/tui")
-    await runTui({ controller, resume: latest?.id })
+    await runTui({ controller, resume: latest?.id, show_thinking })
     store.close()
     return
   }
 
-  await runRepl(controller, config)
+  await runRepl(controller, config, { show_thinking })
   store.close()
 }
 
@@ -168,14 +169,17 @@ async function runHeadless(controller: SessionController, prompt: string, json: 
 }
 
 // The line REPL, for a non-TTY stdin/stdout.
-async function runRepl(controller: SessionController, config: ModelsConfig) {
+// What the REPL shows that a command can change mid-session.
+type View = { show_thinking: boolean }
+
+async function runRepl(controller: SessionController, config: ModelsConfig, view: View) {
   const state = controller.state()
   const window = state.context_size ? ` · ${Math.round(state.context_size / 1024)}K context` : ""
   console.log(dim(`adcode · ${state.model}${window} · ${process.cwd()}`))
 
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   const spinner = createSpinner()
-  controller.subscribe(createRenderer(spinner))
+  controller.subscribe(createRenderer(spinner, view))
   // A permission ask arrives mid-turn; answering it resumes the turn.
   controller.subscribe((event) => {
     if (event.type !== "permission_request") return
@@ -196,7 +200,7 @@ async function runRepl(controller: SessionController, config: ModelsConfig) {
     if (trimmed === "/exit") break
     if (!trimmed) continue
     if (trimmed.startsWith("/")) {
-      await runCommand(trimmed, controller, config, rl, spinner)
+      await runCommand(trimmed, controller, config, rl, spinner, view)
       continue
     }
 
@@ -218,12 +222,20 @@ const COMMANDS: [string, string][] = [
   ["/compact", "fold the history into a summary"],
   ["/model", "list models, or /model <name> to switch"],
   ["/mode", `show the permission mode, or /mode <${PERMISSION_MODES.join("|")}>`],
+  ["/thinking", "show or hide the model's reasoning"],
   ["/sessions", "list recent sessions"],
   ["/resume", "resume a previous session"],
   ["/exit", "exit"],
 ]
 
-async function runCommand(command: string, controller: SessionController, config: ModelsConfig, rl: Interface, spinner: Spinner) {
+async function runCommand(
+  command: string,
+  controller: SessionController,
+  config: ModelsConfig,
+  rl: Interface,
+  spinner: Spinner,
+  view: View,
+) {
   const [name = "", ...rest] = command.split(/\s+/)
   const argument = rest.join(" ")
   if (name === "/help") {
@@ -247,6 +259,10 @@ async function runCommand(command: string, controller: SessionController, config
     if (mode) controller.setMode(mode)
     return
   }
+  if (name === "/thinking") {
+    view.show_thinking = !view.show_thinking
+    return console.log(dim(view.show_thinking ? "reasoning shown" : "reasoning hidden"))
+  }
   if (name === "/sessions") return void (await listRecentSessions(controller))
   if (name === "/resume") return pickAndResume(rl, controller)
   console.log(dim(`unknown command ${name} — /help lists them`))
@@ -254,12 +270,14 @@ async function runCommand(command: string, controller: SessionController, config
 
 // Prints engine and session events as they stream, keeping the spinner off any
 // line that has text on it.
-function createRenderer(spinner: Spinner) {
+function createRenderer(spinner: Spinner, view: View) {
   // The spinner clears its whole line when it stops, so it may only run when the
   // cursor sits on a clean line — never mid-stream, where it would erase text.
   let line_clean = true
   let thinking = false
   return (event: SessionEvent) => {
+    // Hidden reasoning leaves the spinner running, which already reads "thinking…".
+    if (event.type === "thinking" && !view.show_thinking) return
     spinner.stop()
     // Start the answer on its own line so it doesn't run on from the reasoning.
     if (thinking && event.type === "text") process.stdout.write("\n")

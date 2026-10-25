@@ -9,19 +9,20 @@ import {
   createFileState,
   createMemoryStore,
   bash,
+  read,
   DEFAULT_MODELS_CONFIG,
   type ProviderEvent,
 } from "@adcode/core"
 import { App } from "../src/index"
 
-function setup(turns: ProviderEvent[][]) {
+function setup(turns: ProviderEvent[][], show_thinking = false) {
   const controller = createSessionController({
     deps: { store: createMemoryStore(), tools: [bash], cwd: process.cwd(), files: createFileState() },
     models: DEFAULT_MODELS_CONFIG,
     model: "fake",
     provider: createFakeProvider(turns),
   })
-  return { controller, app: render(<App controller={controller} />) }
+  return { controller, app: render(<App controller={controller} show_thinking={show_thinking} />) }
 }
 
 // Ink reads input on the next tick, so give it a moment between keys.
@@ -96,31 +97,124 @@ test("arrow down and enter picks always, so the same command isn't asked again",
   app.unmount()
 })
 
-test("3 denies the call", async () => {
+test("3 denies the call, and the step line shows it failed", async () => {
   const { controller, app } = await startAsking(askTwice.slice(1))
   app.stdin.write("3")
   await controller.idle()
   await settle()
-  expect(allOutput(app)).toContain("permission denied")
+  expect(allOutput(app)).toContain("↳ Bash(echo from-bash) · ctrl+o to expand · 1 failed")
   app.unmount()
 })
 
-test("reasoning and the answer both stay in the transcript after the turn", async () => {
-  const { controller, app } = setup([
-    [
-      { type: "thinking", text: "the user wants a greeting" },
-      { type: "text", text: "hello there" },
-      { type: "done", stop_reason: "end_turn" },
-    ],
-  ])
-  await type(app, "hi")
+const readFour: ProviderEvent[][] = [
+  [
+    { type: "text", text: "Let me look at the store." },
+    ...["a.ts", "b.ts", "c.ts", "d.ts"].map((path, index): ProviderEvent => ({ type: "tool_call", id: `${index}`, name: "glob", input: { pattern: path } })),
+    { type: "done", stop_reason: "tool_use" },
+  ],
+  [{ type: "text", text: "Done." }, { type: "done", stop_reason: "end_turn" }],
+]
+
+test("a step's tool calls collapse to one line under the reply", async () => {
+  const { controller, app } = setup(readFour)
+  await sendAndFinish(controller, app, "look")
+  const printed = allOutput(app)
+  expect(printed).toContain("Let me look at the store.")
+  expect(printed).toContain('↳ Glob("d.ts")  +3 more · ctrl+o to expand')
+  expect(printed).not.toContain('Glob("a.ts")')
+  app.unmount()
+})
+
+test("ctrl+o prints every call of the last step with its result", async () => {
+  const { controller, app } = setup(readFour)
+  await sendAndFinish(controller, app, "look")
+  app.stdin.write("\u000F")
+  await settle()
+  const printed = allOutput(app)
+  for (const path of ["a.ts", "b.ts", "c.ts", "d.ts"]) expect(printed).toContain(`⏺ Glob("${path}")`)
+  app.unmount()
+})
+
+const reasonThenAnswer: ProviderEvent[][] = [
+  [
+    { type: "thinking", text: "the user wants a greeting" },
+    { type: "text", text: "hello there" },
+    { type: "done", stop_reason: "end_turn" },
+  ],
+]
+
+async function sendAndFinish(controller: ReturnType<typeof setup>["controller"], app: ReturnType<typeof render>, message: string) {
+  await type(app, message)
   app.stdin.write("\r")
   await controller.idle()
   await settle()
+}
+
+test("reasoning is hidden by default and only the answer is shown", async () => {
+  const { controller, app } = setup(reasonThenAnswer)
+  await sendAndFinish(controller, app, "hi")
+  expect(allOutput(app)).toContain("hello there")
+  expect(allOutput(app)).not.toContain("the user wants a greeting")
+  app.unmount()
+})
+
+test("with show_thinking the reasoning stays in the transcript above the answer", async () => {
+  const { controller, app } = setup(reasonThenAnswer, true)
+  await sendAndFinish(controller, app, "hi")
   // Static output is printed once, so the last frame is only the footer; check everything printed.
   const printed = allOutput(app)
-  expect(printed).toContain("the user wants a greeting")
-  expect(printed).toContain("hello there")
+  expect(printed.indexOf("the user wants a greeting")).toBeGreaterThan(-1)
   expect(printed.indexOf("the user wants a greeting")).toBeLessThan(printed.lastIndexOf("hello there"))
+  app.unmount()
+})
+
+test("/thinking turns reasoning on for the turns after it", async () => {
+  const { controller, app } = setup(reasonThenAnswer)
+  await type(app, "/thinking")
+  app.stdin.write("\r")
+  await settle()
+  expect(allOutput(app)).toContain("reasoning shown")
+  await sendAndFinish(controller, app, "hi")
+  expect(allOutput(app)).toContain("the user wants a greeting")
+  app.unmount()
+})
+
+test("ctrl+o summarizes a read as a line count instead of printing the file", async () => {
+  const controller = createSessionController({
+    deps: { store: createMemoryStore(), tools: [read], cwd: process.cwd(), files: createFileState() },
+    models: DEFAULT_MODELS_CONFIG,
+    model: "fake",
+    provider: createFakeProvider([
+      [{ type: "tool_call", id: "1", name: "read", input: { path: "package.json" } }, { type: "done", stop_reason: "tool_use" }],
+      [{ type: "text", text: "read it" }, { type: "done", stop_reason: "end_turn" }],
+    ]),
+  })
+  const app = render(<App controller={controller} />)
+  await sendAndFinish(controller, app, "read")
+  app.stdin.write("\u000F")
+  await settle()
+  const total = (await Bun.file("package.json").text()).trimEnd().split("\n").length
+  expect(allOutput(app)).toContain(`⏺ Read(package.json)\n  ↳ Read ${total} lines`)
+  expect(allOutput(app)).not.toContain("1→")
+  app.unmount()
+})
+
+test("the turn's stat line counts the tokens the model reported generating", async () => {
+  const { controller, app } = setup([
+    [
+      { type: "text", text: "a short answer" },
+      { type: "usage", usage: { input_tokens: 900, output_tokens: 42, cache_read_tokens: 0, cache_write_tokens: 0 } },
+      { type: "done", stop_reason: "end_turn" },
+    ],
+  ])
+  await sendAndFinish(controller, app, "hi")
+  expect(allOutput(app)).toMatch(/\d+s · ↓ 42 tokens/)
+  app.unmount()
+})
+
+test("without a reported count the stat line estimates from what streamed", async () => {
+  const { controller, app } = setup([[{ type: "text", text: "x".repeat(400) }, { type: "done", stop_reason: "end_turn" }]])
+  await sendAndFinish(controller, app, "hi")
+  expect(allOutput(app)).toMatch(/\d+s · ↓ 100 tokens/)
   app.unmount()
 })

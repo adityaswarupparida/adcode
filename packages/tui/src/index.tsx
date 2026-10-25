@@ -1,19 +1,30 @@
 // The Ink renderer. It sends commands to a session controller and renders the
 // events it emits; the session itself lives in the controller.
 
+import { isAbsolute, relative } from "node:path"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
 import type { SessionController } from "@adcode/core"
-import type { Message, SessionEvent } from "@adcode/protocol"
+import type { Message, SessionEvent, ToolDisplay } from "@adcode/protocol"
 
 // `resume` is a session to load once the TUI is listening, so its history shows.
-export type RunTuiParams = { controller: SessionController; resume?: string }
+// `show_thinking` starts with the model's reasoning visible; /thinking toggles it.
+export type RunTuiParams = { controller: SessionController; resume?: string; show_thinking?: boolean }
 
-// One finished line of the transcript. The live streaming text is separate.
+type Call = {
+  id: string
+  name: string
+  input: Record<string, unknown>
+  result?: { output: string; is_error: boolean; display?: ToolDisplay }
+}
+
+// One finished line of the transcript. The live streaming text is separate. A
+// "step" is the tool calls of one model response, shown as a single line; a
+// "step_detail" is the same calls printed in full on ctrl+o.
 type Block =
   | { id: number; kind: "user" | "assistant" | "thinking" | "notice" | "error"; text: string }
-  | { id: number; kind: "tool"; name: string; input: unknown }
-  | { id: number; kind: "result"; text: string; is_error: boolean }
+  | { id: number; kind: "step" | "step_detail"; calls: Call[] }
+  // `tokens` is what the model generated during the turn.
   | { id: number; kind: "stat"; duration_ms: number; tokens: number }
 
 type PendingAsk = { id: string; tool: string; input: Record<string, unknown> }
@@ -36,10 +47,13 @@ export async function runTui(params: RunTuiParams): Promise<void> {
   await app.waitUntilExit()
 }
 
-export function App({ controller, resume }: RunTuiParams) {
+export function App({ controller, resume, show_thinking = false }: RunTuiParams) {
   const { exit } = useApp()
   const [blocks, setBlocks] = useState<Block[]>([])
   const [live, setLive] = useState<{ text: string; thinking: string }>({ text: "", thinking: "" })
+  // The step in progress, and the last finished one, which ctrl+o expands.
+  const [liveStep, setLiveStep] = useState<Call[]>([])
+  const lastStep = useRef<Call[]>([])
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(controller.state().running)
   const [pending, setPending] = useState<PendingAsk[]>([])
@@ -48,29 +62,37 @@ export function App({ controller, resume }: RunTuiParams) {
   const [, setRevision] = useState(0)
 
   const nextId = useRef(0)
+  // Read by the event handler, which subscribes once and so can't see state updates.
+  const [showThinking, setShowThinking] = useState(show_thinking)
+  const showThinkingRef = useRef(show_thinking)
+  showThinkingRef.current = showThinking
   const { stdout } = useStdout()
 
   // Spinner + elapsed timer for the activity line, ticking only while a turn runs.
+  // The clock restarts with each message, so a queued one gets its own count.
   const [tick, setTick] = useState(0)
   const startedAt = useRef(0)
   useEffect(() => {
     if (!busy) return
-    startedAt.current = Date.now()
     setTick(0)
     const id = setInterval(() => setTick((t) => t + 1), 100)
     return () => clearInterval(id)
   }, [busy])
+  // Tokens the model has generated this turn: the counts it reported for finished
+  // responses, plus an estimate (~4 characters a token) for the one still streaming.
+  const reportedTokens = useRef(0)
+  const streamingChars = useRef(0)
+  const turnTokens = () => reportedTokens.current + Math.round(streamingChars.current / 4)
 
   useEffect(() => {
     const push = (...items: NewBlock[]) =>
       setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
-    // Streaming reasoning and text accumulate here, and each is kept as a block once
-    // something else starts: reasoning when the answer begins, both at a tool call,
-    // a notice, or the end of the turn.
+    // Streaming reasoning and text accumulate here and become blocks once something
+    // else starts; reasoning is kept only while it is shown.
     let text = ""
     let thinking = ""
     const flushThinking = () => {
-      if (thinking.trim()) push({ kind: "thinking", text: thinking.trim() })
+      if (thinking.trim() && showThinkingRef.current) push({ kind: "thinking", text: thinking.trim() })
       thinking = ""
     }
     const flushText = () => {
@@ -79,38 +101,66 @@ export function App({ controller, resume }: RunTuiParams) {
       text = ""
       setLive({ text: "", thinking: "" })
     }
+    // A step ends when the model's next response starts, or anything else is printed.
+    let step: Call[] = []
+    const flushStep = () => {
+      if (step.length > 0) {
+        push({ kind: "step", calls: step })
+        lastStep.current = step
+      }
+      step = []
+      setLiveStep([])
+    }
+    const flushAll = () => {
+      flushText()
+      flushStep()
+    }
 
     const onEvent = (event: SessionEvent) => {
       switch (event.type) {
-        // Thinking arrives as per-token deltas: accumulate and show the whole chain
-        // as it streams (Ink wraps it), so the start never scrolls out of view.
+        // Thinking arrives as per-token deltas. It always accumulates, so /thinking
+        // can reveal a chain mid-stream; hidden, it only turns the spinner to "thinking".
         case "thinking":
+          streamingChars.current += event.text.length
           thinking += event.text
           return setLive((current) => ({ ...current, thinking }))
         case "text":
+          streamingChars.current += event.text.length
           flushThinking()
+          flushStep()
           text += event.text
           return setLive({ text, thinking: "" })
+        case "turn_start":
+          return flushStep()
         case "user":
+          startedAt.current = Date.now()
+          reportedTokens.current = 0
+          streamingChars.current = 0
           return push({ kind: "user", text: event.text })
+        // The real count replaces the estimate for the response that just finished.
+        case "usage":
+          reportedTokens.current += event.usage.output_tokens
+          streamingChars.current = 0
+          return
         case "tool_use":
           flushText()
-          return push({ kind: "tool", name: event.name, input: event.input })
+          step = [...step, { id: event.id, name: event.name, input: event.input }]
+          return setLiveStep(step)
         case "tool_result": {
-          const display = event.display
-          const summary = display?.kind === "diff" ? `${display.path} +${display.added} -${display.removed}` : preview(event.output)
-          return push({ kind: "result", text: event.is_error ? preview(event.output) : summary, is_error: event.is_error })
+          const result = { output: event.output, is_error: event.is_error, display: event.display }
+          step = step.map((call) => (call.id === event.tool_use_id ? { ...call, result } : call))
+          return setLiveStep(step)
         }
         case "notice":
-          flushText()
+          flushAll()
           return push({ kind: "notice", text: event.text })
         case "error":
-          flushText()
+          flushAll()
           return push({ kind: "error", text: event.message })
         case "turn_end":
-          flushText()
+          flushAll()
           if (event.reason === "aborted") push({ kind: "notice", text: "interrupted" })
-          return push({ kind: "stat", duration_ms: event.duration_ms, tokens: event.tokens })
+          return push({ kind: "stat", duration_ms: event.duration_ms, tokens: turnTokens() })
         case "turn_diff": {
           const added = event.files.reduce((total, file) => total + file.added, 0)
           const removed = event.files.reduce((total, file) => total + file.removed, 0)
@@ -124,13 +174,13 @@ export function App({ controller, resume }: RunTuiParams) {
         case "queue":
           return setQueue(event.items)
         case "status":
-          flushText()
+          flushAll()
           setBusy(event.running)
           return setRevision((revision) => revision + 1)
         // <Static> can't erase what it printed, so a loaded session is appended
         // under a divider rather than replacing the screen.
         case "session":
-          flushText()
+          flushAll()
           push(
             { kind: "notice", text: event.id ? `resumed "${event.title}"` : "context cleared — a new session starts on your next message" },
             ...historyBlocks(event.messages),
@@ -173,12 +223,25 @@ export function App({ controller, resume }: RunTuiParams) {
       else exit()
       return
     }
+    // <Static> can't reopen a printed line, so expanding prints the step in full below.
+    if (key.ctrl && ch === "o") {
+      const calls = liveStep.length > 0 ? liveStep : lastStep.current
+      if (calls.length > 0) setBlocks((prev) => [...prev, { id: nextId.current++, kind: "step_detail", calls }])
+      return
+    }
     if (key.return) {
       const text = input.trim()
       setInput("")
       if (!text) return
       if (text === "/exit") return exit()
       if (text === "/clear") return controller.clear()
+      if (text === "/thinking") {
+        setShowThinking(!showThinking)
+        return setBlocks((prev) => [
+          ...prev,
+          { id: nextId.current++, kind: "notice", text: showThinking ? "reasoning hidden" : "reasoning shown" },
+        ])
+      }
       // Sent mid-turn, a message queues and runs once the turn ends.
       controller.send(text)
       return
@@ -191,7 +254,7 @@ export function App({ controller, resume }: RunTuiParams) {
   const cols = stdout?.columns ?? 80
   const rule = "─".repeat(cols)
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-  const elapsed = busy ? Math.floor((Date.now() - startedAt.current) / 1000) : 0
+  const elapsed = busy ? Date.now() - startedAt.current : 0
   const queued = queue.length > 0 ? ` · ${queue.length} queued` : ""
 
   // <Static> prints each finished item once into the terminal's scrollback and never
@@ -203,26 +266,24 @@ export function App({ controller, resume }: RunTuiParams) {
     <>
       <Static items={history}>
         {(item) =>
-          item.kind === "banner" ? <Banner key="banner" cols={cols} /> : <BlockView key={item.id} block={item} />
+          item.kind === "banner" ? <Banner key="banner" cols={cols} /> : <BlockView key={item.id} block={item} cwd={state.cwd} />
         }
       </Static>
 
-      {live.thinking ? <Text dimColor>{live.thinking}</Text> : null}
+      {live.thinking && showThinking ? <Text dimColor>{live.thinking}</Text> : null}
       {live.text ? <Text>{live.text}</Text> : null}
+      {liveStep.length > 0 ? <StepLine calls={liveStep} cwd={state.cwd} /> : null}
 
-      {/* Volatile state (spinner, timer, context) left; the model anchored right so it never jitters. */}
+      {/* Activity on the left, session state on the right, so the state never moves as activity comes and goes. */}
       <Box width={cols} justifyContent="space-between">
         <Text>
-          {busy ? <Text color={ACCENT}>{frames[tick % frames.length]} working… </Text> : null}
-          <Text dimColor>
-            {contextStatus(state.context_tokens, state.context_size)}
-            {busy ? ` · ${elapsed}s` : ""}
-            {queued}
-          </Text>
+          {busy ? <Text color={ACCENT}>{`${frames[tick % frames.length]} ${live.thinking ? "thinking" : "working"}… `}</Text> : null}
+          {busy ? <Text dimColor>{`(${formatDuration(elapsed)} · ↓ ${formatTokens(turnTokens())} tokens · ctrl+c to stop)${queued}`}</Text> : null}
         </Text>
         <Text dimColor>
-          {state.mode === "ask" ? "" : `${state.mode} · `}
-          {state.model}
+          {[state.mode === "ask" ? "" : state.mode, contextStatus(state.context_tokens, state.context_size), state.model]
+            .filter(Boolean)
+            .join(" · ")}
         </Text>
       </Box>
       {ask ? (
@@ -330,7 +391,7 @@ function Banner({ cols }: { cols: number }) {
   )
 }
 
-const BlockView = memo(function BlockView({ block }: { block: Block }) {
+const BlockView = memo(function BlockView({ block, cwd }: { block: Block; cwd: string }) {
   switch (block.kind) {
     case "user":
       return <Text color={ACCENT}>{"› " + block.text}</Text>
@@ -338,39 +399,156 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
       return <Text>{block.text}</Text>
     case "thinking":
       return <Text dimColor>{block.text}</Text>
-    case "tool":
-      return <Text dimColor>{`⏺ ${block.name}(${JSON.stringify(block.input)})`}</Text>
-    case "result":
-      return <Text dimColor>{"  ↳ "}{block.is_error ? <Text color="red">{block.text}</Text> : block.text}</Text>
+    case "step":
+      return <StepLine calls={block.calls} cwd={cwd} />
+    case "step_detail":
+      return <StepDetail calls={block.calls} cwd={cwd} />
     case "notice":
       return <Text dimColor>{"· " + block.text}</Text>
     case "error":
       return <Text color="red">{"✗ " + block.text}</Text>
     case "stat":
-      return <Text dimColor>{`  ${formatDuration(block.duration_ms)} · ${formatTokens(block.tokens)} tokens`}</Text>
+      return <Text dimColor>{`  ${formatDuration(block.duration_ms)} · ↓ ${formatTokens(block.tokens)} tokens`}</Text>
   }
 })
 
-// A stored conversation as transcript blocks: what was said and which tools ran.
+// Shows only the latest call, with a count of the others and any failures.
+function StepLine({ calls, cwd }: { calls: Call[]; cwd: string }) {
+  const latest = calls.at(-1)
+  if (!latest) return null
+  const others = calls.length - 1
+  const failed = calls.filter((call) => call.result?.is_error).length
+  const diff = latest.result?.display?.kind === "diff" ? ` +${latest.result.display.added} -${latest.result.display.removed}` : ""
+  return (
+    <Text dimColor>
+      {`  ↳ ${callLabel(latest, cwd)}${diff}${others > 0 ? `  +${others} more` : ""} · ctrl+o to expand`}
+      {failed > 0 ? <Text color="red">{` · ${failed} failed`}</Text> : null}
+    </Text>
+  )
+}
+
+// Results are summarized (counts, diffs, the todo list) rather than printed raw.
+function StepDetail({ calls, cwd }: { calls: Call[]; cwd: string }) {
+  return (
+    <Box flexDirection="column">
+      {calls.map((call) => (
+        <Box key={call.id} flexDirection="column">
+          <Text dimColor>{`⏺ ${callLabel(call, cwd)}`}</Text>
+          {call.result ? <ResultDetail result={call.result} /> : null}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+const MAX_DETAIL_DIFF_LINES = 20
+const TODO_MARKER = { pending: "☐", in_progress: "◐", done: "☒" } as const
+
+function ResultDetail({ result }: { result: NonNullable<Call["result"]> }) {
+  const display = result.display
+  if (result.is_error) return <Text color="red">{`  ↳ ${preview(result.output)}`}</Text>
+  if (display?.kind === "diff") {
+    const lines = display.hunks.flatMap((hunk) => hunk.lines)
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{`  ↳ Updated ${display.path} with ${plural(display.added, "addition")} and ${plural(display.removed, "removal")}`}</Text>
+        {lines.slice(0, MAX_DETAIL_DIFF_LINES).map((line, index) => (
+          <Text key={index} color={line.startsWith("+") ? "green" : line.startsWith("-") ? "red" : undefined} dimColor={line.startsWith(" ")}>
+            {`      ${line}`}
+          </Text>
+        ))}
+        {lines.length > MAX_DETAIL_DIFF_LINES ? <Text dimColor>{`      … ${lines.length - MAX_DETAIL_DIFF_LINES} more lines`}</Text> : null}
+      </Box>
+    )
+  }
+  if (display?.kind === "todo") {
+    return (
+      <Box flexDirection="column">
+        {display.items.map((item, index) => (
+          <Text key={index} dimColor={item.status === "done"}>{`  ${index === 0 ? "↳" : " "} ${TODO_MARKER[item.status]} ${item.content}`}</Text>
+        ))}
+      </Box>
+    )
+  }
+  return <Text dimColor>{`  ↳ ${resultSummary(result)}`}</Text>
+}
+
+function resultSummary(result: NonNullable<Call["result"]>): string {
+  const display = result.display
+  if (display?.kind === "read") {
+    if (display.lines === 0) return "Read an empty file"
+    if (display.lines === display.total) return `Read ${plural(display.lines, "line")}`
+    return `Read lines ${display.from}–${display.from + display.lines - 1} of ${display.total}`
+  }
+  if (display?.kind === "found") {
+    return `Found ${plural(display.count, display.unit === "match" ? "match" : "file")}${display.capped ? " (stopped at the limit)" : ""}`
+  }
+  if (display?.kind === "diff") return `${display.path} +${display.added} -${display.removed}`
+  if (display?.kind === "todo") return plural(display.items.length, "item")
+  return preview(result.output)
+}
+
+function plural(count: number, noun: string): string {
+  if (count === 1) return `1 ${noun}`
+  return `${count} ${noun.endsWith("ch") ? `${noun}es` : `${noun}s`}`
+}
+
+const MAX_LABEL_CHARS = 80
+
+// A call as its tool and main argument, e.g. Read(src/loop.ts) or Bash(bun test).
+function callLabel(call: Call, cwd: string): string {
+  const argument = (key: string) => {
+    const value = call.input[key]
+    return typeof value === "string" ? value : ""
+  }
+  const title = call.name.charAt(0).toUpperCase() + call.name.slice(1)
+  if (call.name === "read" || call.name === "write" || call.name === "edit") return `${title}(${shortPath(argument("path"), cwd)})`
+  if (call.name === "bash") return `${title}(${clip(argument("command"))})`
+  if (call.name === "grep" || call.name === "glob") return `${title}(${clip(JSON.stringify(argument("pattern")))})`
+  if (call.name === "todo") return `${title}(${Array.isArray(call.input.items) ? call.input.items.length : 0} items)`
+  return `${call.name}(${clip(JSON.stringify(call.input))})`
+}
+
+// Paths inside the working directory are shown relative to it.
+function shortPath(path: string, cwd: string): string {
+  if (!isAbsolute(path)) return path
+  const inside = relative(cwd, path)
+  return inside.startsWith("..") ? path : inside
+}
+
+function clip(text: string): string {
+  const line = text.split("\n")[0] ?? ""
+  return line.length > MAX_LABEL_CHARS || text.includes("\n") ? `${line.slice(0, MAX_LABEL_CHARS)}…` : line
+}
+
+// A stored conversation as transcript blocks, each response's tool calls as one step.
 function historyBlocks(messages: Message[]): NewBlock[] {
+  const results = new Map(
+    messages.flatMap((message) =>
+      message.content.flatMap((block) =>
+        block.type === "tool_result" ? [[block.tool_use_id, { output: block.output, is_error: block.is_error }] as const] : [],
+      ),
+    ),
+  )
   return messages.flatMap((message): NewBlock[] => {
     if (message.role === "system") return []
-    return message.content.flatMap((block): NewBlock[] => {
-      if (block.type === "text" && block.text.trim()) return [{ kind: message.role === "user" ? "user" : "assistant", text: block.text.trim() }]
-      if (block.type === "tool_use") return [{ kind: "tool", name: block.name, input: block.input }]
-      if (block.type === "tool_result") return [{ kind: "result", text: preview(block.output), is_error: block.is_error }]
-      return []
-    })
+    const said = message.content.flatMap((block): NewBlock[] =>
+      block.type === "text" && block.text.trim() ? [{ kind: message.role === "user" ? "user" : "assistant", text: block.text.trim() }] : [],
+    )
+    const calls = message.content.flatMap((block): Call[] =>
+      block.type === "tool_use" ? [{ id: block.id, name: block.name, input: block.input, result: results.get(block.id) }] : [],
+    )
+    return calls.length > 0 ? [...said, { kind: "step", calls }] : said
   })
 }
 
-// The left status: how much of the model's window the conversation fills. Idle it
-// reads as the window size alone (no lying "0%"); once in use it shows used tokens,
-// the window, and a percent floored at 1 so any real usage looks alive.
+// How much of the model's window the conversation fills. Before any use it reads as
+// the window size alone (no lying "0%"); after, a percent floored at 1 so any real
+// usage looks alive.
 function contextStatus(used: number, window: number | undefined): string {
   if (!window) return `${formatTokens(used)} tokens`
   if (used === 0) return `${Math.round(window / 1024)}K context`
-  return `${formatTokens(used)} / ${Math.round(window / 1024)}K · ${Math.max(1, Math.round((used / window) * 100))}%`
+  return `${Math.max(1, Math.round((used / window) * 100))}% context used`
 }
 
 // The first few lines of a tool's output, each clipped so one very long line can't
@@ -379,6 +557,7 @@ function contextStatus(used: number, window: number | undefined): string {
 const PREVIEW_LINES = 3
 function preview(output: string): string {
   return output
+    .trimEnd()
     .split("\n")
     .slice(0, PREVIEW_LINES)
     .map((line) => (line.length > 100 ? `${line.slice(0, 100)}…` : line))

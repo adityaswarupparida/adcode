@@ -21,7 +21,11 @@ export const glob = defineTool({
       if (matches.length >= MAX_MATCHES) break
     }
     matches.sort()
-    return { output: matches.length ? matches.join("\n") : "(no matches)", is_error: false }
+    return {
+      output: matches.length ? matches.join("\n") : "(no matches)",
+      is_error: false,
+      display: { kind: "found", count: matches.length, unit: "file", capped: matches.length >= MAX_MATCHES },
+    }
   },
 })
 
@@ -75,7 +79,21 @@ export const grep = defineTool({
       : input.count_only
         ? Object.entries(counts).map(([path, n]) => `${path}: ${n}`)
         : results
-    return { output: output.length ? output.join("\n") : "(no matches)", is_error: false }
+    const count = input.files_only
+      ? fileMatches.length
+      : input.count_only
+        ? Object.values(counts).reduce((total, n) => total + n, 0)
+        : results.length
+    return {
+      output: output.length ? output.join("\n") : "(no matches)",
+      is_error: false,
+      display: {
+        kind: "found",
+        count,
+        unit: input.files_only ? "file" : "match",
+        capped: (input.files_only ? fileMatches.length : results.length) >= MAX_MATCHES,
+      },
+    }
   },
 })
 

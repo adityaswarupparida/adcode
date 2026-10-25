@@ -32,6 +32,7 @@ export type SessionControllerParams = {
 export type PermissionAnswer = "allow" | "always" | "deny"
 
 export type ControllerState = {
+  cwd: string
   session_id: string | undefined
   title: string
   model: string
@@ -228,6 +229,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
 
     state() {
       return {
+        cwd: params.deps.cwd,
         session_id: state.conversation.id,
         title: state.conversation.title,
         model: state.model,

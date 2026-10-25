@@ -239,3 +239,19 @@ test("grep files_only option returns unique matching file paths without line con
   expect(filesOnly.output).not.toContain("const")
   expect(filesOnly.output).not.toContain(": 3")
 })
+
+test("read reports how many lines it returned, from where, out of how many", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "a\nb\nc\n")
+  expect((await read.run({ path: "f.txt" }, ctx(root))).display).toEqual({ kind: "read", from: 1, lines: 3, total: 3 })
+  expect((await read.run({ path: "f.txt", offset: 1, limit: 1 }, ctx(root))).display).toEqual({ kind: "read", from: 2, lines: 1, total: 3 })
+})
+
+test("glob and grep report how many files or matches they found", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "a.ts"), "const x = 1\nconst y = 2\n")
+  writeFileSync(join(root, "b.ts"), "const z = 3\n")
+  expect((await glob.run({ pattern: "*.ts" }, ctx(root))).display).toEqual({ kind: "found", count: 2, unit: "file", capped: false })
+  expect((await grep.run({ pattern: "const" }, ctx(root))).display).toEqual({ kind: "found", count: 3, unit: "match", capped: false })
+  expect((await grep.run({ pattern: "const", files_only: true }, ctx(root))).display).toEqual({ kind: "found", count: 2, unit: "file", capped: false })
+})
