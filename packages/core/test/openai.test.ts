@@ -139,3 +139,15 @@ test("the final usage frame reports token counts with cached tokens split out", 
     usage: { input_tokens: 40, output_tokens: 7, cache_read_tokens: 60, cache_write_tokens: 0 },
   })
 })
+
+test("a 5xx without Retry-After waits the backoff before retrying instead of retrying at once", async () => {
+  const sent: number[] = []
+  globalThis.fetch = (async () => {
+    sent.push(Date.now())
+    if (sent.length === 1) return new Response("busy", { status: 500 })
+    return new Response(OK_STREAM, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }) as unknown as typeof fetch
+  const events = await collect([user])
+  expect(events).toContainEqual({ type: "text", text: "ok" })
+  expect(sent[1]! - sent[0]!).toBeGreaterThanOrEqual(900)
+})

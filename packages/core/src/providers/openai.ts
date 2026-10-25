@@ -262,7 +262,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 // Honor a Retry-After header (seconds), capped, when the server sends one.
 function retryAfterMs(response: Response): number | undefined {
-  const seconds = Number(response.headers.get("retry-after"))
+  // A missing header must fall back to backoff; Number(null) is 0, which would retry at once.
+  const header = response.headers.get("retry-after")
+  if (!header) return undefined
+  const seconds = Number(header)
   return Number.isFinite(seconds) ? Math.min(seconds, 30) * 1000 : undefined
 }
 
