@@ -11,7 +11,7 @@ export type RunTuiParams = { controller: SessionController; resume?: string }
 
 // One finished line of the transcript. The live streaming text is separate.
 type Block =
-  | { id: number; kind: "user" | "assistant" | "notice" | "error"; text: string }
+  | { id: number; kind: "user" | "assistant" | "thinking" | "notice" | "error"; text: string }
   | { id: number; kind: "tool"; name: string; input: unknown }
   | { id: number; kind: "result"; text: string; is_error: boolean }
   | { id: number; kind: "stat"; duration_ms: number; tokens: number }
@@ -64,28 +64,32 @@ export function App({ controller, resume }: RunTuiParams) {
   useEffect(() => {
     const push = (...items: NewBlock[]) =>
       setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
-    // Streaming text accumulates here and is pushed as one block when a tool call,
-    // notice, or the end of the turn interrupts it.
+    // Streaming reasoning and text accumulate here, and each is kept as a block once
+    // something else starts: reasoning when the answer begins, both at a tool call,
+    // a notice, or the end of the turn.
     let text = ""
     let thinking = ""
+    const flushThinking = () => {
+      if (thinking.trim()) push({ kind: "thinking", text: thinking.trim() })
+      thinking = ""
+    }
     const flushText = () => {
+      flushThinking()
       if (text.trim()) push({ kind: "assistant", text: text.trim() })
       text = ""
-      thinking = ""
       setLive({ text: "", thinking: "" })
     }
 
     const onEvent = (event: SessionEvent) => {
       switch (event.type) {
         // Thinking arrives as per-token deltas: accumulate and show the whole chain
-        // as it streams (Ink wraps it), so the start never scrolls out of view. It
-        // clears once the answer text begins.
+        // as it streams (Ink wraps it), so the start never scrolls out of view.
         case "thinking":
           thinking += event.text
           return setLive((current) => ({ ...current, thinking }))
         case "text":
+          flushThinking()
           text += event.text
-          thinking = ""
           return setLive({ text, thinking: "" })
         case "user":
           return push({ kind: "user", text: event.text })
@@ -149,11 +153,19 @@ export function App({ controller, resume }: RunTuiParams) {
   }, [controller, resume])
 
   const ask = pending[0]
+  // The highlighted option in the permission box, back on "Yes" for each new ask.
+  const [choice, setChoice] = useState(0)
+  useEffect(() => setChoice(0), [ask?.id])
+
   useInput((ch, key) => {
-    // Permission prompt: y allows, a always allows, anything else denies.
+    // Permission box: arrows move, enter picks, 1-3 pick directly, esc is no.
     if (ask) {
-      const choice = ch.toLowerCase()
-      controller.resolvePermission(ask.id, choice === "y" ? "allow" : choice === "a" ? "always" : "deny")
+      if (key.ctrl && ch === "c") return controller.interrupt()
+      if (key.upArrow) return setChoice((current) => (current + ANSWERS.length - 1) % ANSWERS.length)
+      if (key.downArrow || key.tab) return setChoice((current) => (current + 1) % ANSWERS.length)
+      const picked = key.escape ? ANSWERS.indexOf("deny") : key.return ? choice : Number(ch) - 1
+      const answer = ANSWERS[picked]
+      if (answer) controller.resolvePermission(ask.id, answer)
       return
     }
     if (key.ctrl && ch === "c") {
@@ -213,17 +225,73 @@ export function App({ controller, resume }: RunTuiParams) {
           {state.model}
         </Text>
       </Box>
-      <Text dimColor>{rule}</Text>
       {ask ? (
-        <Text color="yellow">{`allow ${ask.tool}(${JSON.stringify(ask.input)})? [y]es / [a]lways / [N]o `}</Text>
+        <PermissionBox ask={ask} choice={choice} cols={cols} />
       ) : (
-        <Text>
-          {"› "}
-          {input}
-          <Text dimColor>▏</Text>
-        </Text>
+        <>
+          <Text dimColor>{rule}</Text>
+          <Text>
+            {"› "}
+            {input}
+            <Text dimColor>▏</Text>
+          </Text>
+          <Text dimColor>{rule}</Text>
+        </>
       )}
-      <Text dimColor>{rule}</Text>
+    </>
+  )
+}
+
+const ANSWERS = ["allow", "always", "deny"] as const
+
+const PREVIEW_DIFF_LINES = 8
+
+// Shown in place of the input while a tool waits for permission: what the call will
+// do, then the three answers with the highlighted one marked.
+function PermissionBox({ ask, choice, cols }: { ask: PendingAsk; choice: number; cols: number }) {
+  const command = typeof ask.input.command === "string" ? ask.input.command : undefined
+  const path = typeof ask.input.path === "string" ? ask.input.path : undefined
+  const title = command !== undefined ? "Bash command" : ask.tool === "edit" ? "Edit file" : ask.tool === "write" ? "Write file" : `Use ${ask.tool}`
+  // Always-allow covers one exact bash command, but every call of any other tool.
+  const scope = ask.tool === "bash" ? "this command" : `${ask.tool} calls`
+  const labels = ["Yes", `Yes, and don't ask again for ${scope} this session`, "No (esc)"]
+  return (
+    <Box flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1} width={cols}>
+      <Text bold>{title}</Text>
+      <Box flexDirection="column" paddingLeft={2} marginBottom={1}>
+        {command !== undefined ? <Text>{command}</Text> : null}
+        {command === undefined && path ? <Text>{path}</Text> : null}
+        {ask.tool === "edit" ? <DiffPreview removed={ask.input.old_string} added={ask.input.new_string} /> : null}
+        {ask.tool === "write" ? <DiffPreview added={ask.input.content} /> : null}
+        {command === undefined && !path ? <Text dimColor>{JSON.stringify(ask.input)}</Text> : null}
+      </Box>
+      <Text>Do you want to proceed?</Text>
+      {labels.map((label, index) =>
+        index === choice ? (
+          <Text key={label} color={ACCENT}>{`❯ ${index + 1}. ${label}`}</Text>
+        ) : (
+          <Text key={label}>{`  ${index + 1}. ${label}`}</Text>
+        ),
+      )}
+    </Box>
+  )
+}
+
+// The first lines of what an edit removes and adds, so the change is clear before it runs.
+function DiffPreview({ removed, added }: { removed?: unknown; added?: unknown }) {
+  const lines = (value: unknown) => (typeof value === "string" ? value.split("\n") : [])
+  const removed_lines = lines(removed)
+  const added_lines = lines(added)
+  const hidden = Math.max(0, removed_lines.length - PREVIEW_DIFF_LINES) + Math.max(0, added_lines.length - PREVIEW_DIFF_LINES)
+  return (
+    <>
+      {removed_lines.slice(0, PREVIEW_DIFF_LINES).map((line, index) => (
+        <Text key={`-${index}`} color="red">{`- ${line}`}</Text>
+      ))}
+      {added_lines.slice(0, PREVIEW_DIFF_LINES).map((line, index) => (
+        <Text key={`+${index}`} color="green">{`+ ${line}`}</Text>
+      ))}
+      {hidden > 0 ? <Text dimColor>{`… ${hidden} more lines`}</Text> : null}
     </>
   )
 }
@@ -268,6 +336,8 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
       return <Text color={ACCENT}>{"› " + block.text}</Text>
     case "assistant":
       return <Text>{block.text}</Text>
+    case "thinking":
+      return <Text dimColor>{block.text}</Text>
     case "tool":
       return <Text dimColor>{`⏺ ${block.name}(${JSON.stringify(block.input)})`}</Text>
     case "result":
