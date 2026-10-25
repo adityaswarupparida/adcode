@@ -4,6 +4,7 @@
 
 import { existsSync, statSync } from "node:fs"
 import { z } from "zod"
+import { diffDisplay } from "../diff"
 import { confine } from "../paths"
 import { defineTool, type ToolContext, type ToolResult } from "../tool"
 
@@ -24,8 +25,10 @@ export const read = defineTool({
     const abs = confine(ctx.cwd, input.path)
     if (!abs) return outside(input.path)
 
+    if (!existsSync(abs)) return { output: `no such file: ${input.path}`, is_error: true }
+    if (statSync(abs).isDirectory()) return { output: `${input.path} is a directory; use glob to list its files`, is_error: true }
+
     const file = Bun.file(abs)
-    if (!(await file.exists())) return { output: `no such file: ${input.path}`, is_error: true }
 
     const text = await file.text()
     ctx.files.markRead(abs, statSync(abs).mtimeMs)
@@ -52,17 +55,24 @@ export const write = defineTool({
   input: z.object({ path: z.string(), content: z.string() }),
   read_only: false,
   concurrency_safe: false,
+  edits_files: true,
   async run(input, ctx) {
     const abs = confine(ctx.cwd, input.path)
     if (!abs) return outside(input.path)
 
-    if (existsSync(abs)) {
+    const exists = existsSync(abs)
+    if (exists) {
       const stale = requireFresh(abs, input.path, ctx)
       if (stale) return stale
     }
+    const before = exists ? await Bun.file(abs).text() : ""
     await Bun.write(abs, input.content)
     ctx.files.markRead(abs, statSync(abs).mtimeMs)
-    return { output: `wrote ${input.path} (${input.content.length} chars)`, is_error: false }
+    return {
+      output: `wrote ${input.path} (${input.content.length} chars)`,
+      is_error: false,
+      display: diffDisplay(input.path, before, input.content),
+    }
   },
 })
 
@@ -78,6 +88,7 @@ export const edit = defineTool({
   }),
   read_only: false,
   concurrency_safe: false,
+  edits_files: true,
   async run(input, ctx) {
     const abs = confine(ctx.cwd, input.path)
     if (!abs) return outside(input.path)
@@ -103,7 +114,11 @@ export const edit = defineTool({
 
     await Bun.write(abs, next)
     ctx.files.markRead(abs, statSync(abs).mtimeMs)
-    return { output: `edited ${input.path} (${count} replacement${count > 1 ? "s" : ""})`, is_error: false }
+    return {
+      output: `edited ${input.path} (${count} replacement${count > 1 ? "s" : ""})`,
+      is_error: false,
+      display: diffDisplay(input.path, content, next),
+    }
   },
 })
 

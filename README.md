@@ -23,8 +23,16 @@ Pick a model with `ADCODE_MODEL` (defaults to `qwen2.5`):
 ADCODE_MODEL=qwen2.5 bun start
 ```
 
-In the prompt, type a request; the agent streams its reply and asks before running any command.
-Ctrl-C interrupts the current turn without quitting. `/exit` quits.
+In the prompt, type a request; the agent streams its reply and asks before running any command
+(`y` once, `a` always for this session). A message typed mid-turn queues. Ctrl-C interrupts the
+current turn without quitting. `/exit` quits.
+
+```sh
+bun start --resume                          # continue the last session in this directory
+bun start --mode accept_edits               # let file edits through without asking
+bun start -p "explain src/loop.ts"          # run one prompt headless and print the answer
+bun start -p "fix the test" --mode full_access --json   # every event as a line of JSON
+```
 
 ## Layout
 
@@ -33,12 +41,13 @@ A Bun-workspaces monorepo, split by boundary:
 ```
 packages/
   protocol/   the wire contract — serializable types only (Message, EngineEvent)
-  core/       the headless engine — loop, providers, tools, permission, store
-  cli/        the terminal front end
+  core/       the headless engine — loop, providers, tools, permission, store, session controller
+  tui/        the Ink terminal UI
+  cli/        the entry point — wires the engine and picks a front end (TUI, line REPL, or -p)
 ```
 
-Dependency direction: `protocol` depends on nothing; `core` depends on `protocol`; `cli` depends on
-both. New surfaces (web, desktop, mobile) and a Go control plane attach to `protocol` without
+Dependency direction: `protocol` depends on nothing; `core` depends on `protocol`; `tui` and `cli`
+depend on both. New surfaces (web, desktop, mobile) and a Go control plane attach to `protocol` without
 touching the engine.
 
 ## How it works
@@ -48,6 +57,11 @@ nothing about the model, tools, or storage. A **provider** adapts a model backen
 OpenAI-compatible API, or Anthropic's Messages API) to a normalized event stream. **Tools** are capabilities the model can call; every call passes through
 a **permission** gate first. A **session** is an append-only log of events, so state is rebuilt by
 replaying it.
+
+A **session controller** wraps the loop for clients: it takes commands (send, interrupt, answer a
+permission ask, switch model or mode, resume, revert a turn) and emits plain-JSON events, so the
+TUI, the line REPL, and a headless run all drive the same session the same way. In a git repo it
+snapshots the working tree around each turn, so every turn has a diff and can be reverted.
 
 Extending is adding an adapter behind an existing interface: a new provider (`ModelProvider`), a new
 tool (`Tool`), or a new store (`SessionStore`). The loop does not change.

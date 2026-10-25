@@ -125,3 +125,17 @@ test("messages map to OpenAI shape: tool results become tool messages", async ()
   })
   expect(sent[2]).toEqual({ role: "tool", tool_call_id: "call_a", content: "1→const x = 1" })
 })
+
+test("the final usage frame reports token counts with cached tokens split out", async () => {
+  const sent = stubFetch(
+    'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n' +
+      'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":60}}}\n\n' +
+      "data: [DONE]\n\n",
+  )
+  const events = await collect([user])
+  expect(sent.body().stream_options).toEqual({ include_usage: true })
+  expect(events).toContainEqual({
+    type: "usage",
+    usage: { input_tokens: 40, output_tokens: 7, cache_read_tokens: 60, cache_write_tokens: 0 },
+  })
+})

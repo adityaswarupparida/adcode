@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { ToolDisplay } from "@adcode/protocol"
 import type { FileState } from "./file-state"
 
 export type ToolSchema = {
@@ -13,15 +14,19 @@ export type ToolContext = {
   files: FileState
 }
 
+// `output` is what the model sees; `display` is only for the screen.
 export type ToolResult = {
   output: string
   is_error: boolean
+  display?: ToolDisplay
 }
 
 /**
  * A capability the model can invoke. `read_only` skips the permission prompt and
- * `concurrency_safe` allows parallel runs; set either only when guaranteed. `run`
- * may throw — the caller turns that into an error result.
+ * `concurrency_safe` allows parallel runs; set either only when guaranteed.
+ * `edits_files` marks a tool that only changes files in the working directory, which
+ * an accept-edits permission mode lets through. `run` may throw — the caller turns
+ * that into an error result.
  */
 export type Tool = {
   name: string
@@ -29,6 +34,7 @@ export type Tool = {
   input: z.ZodType
   read_only: boolean
   concurrency_safe: boolean
+  edits_files?: boolean
   run(input: unknown, ctx: ToolContext): Promise<ToolResult>
 }
 
@@ -39,6 +45,7 @@ export function defineTool<S extends z.ZodType>(def: {
   input: S
   read_only: boolean
   concurrency_safe: boolean
+  edits_files?: boolean
   run(input: z.infer<S>, ctx: ToolContext): Promise<ToolResult>
 }): Tool {
   return {
@@ -47,6 +54,7 @@ export function defineTool<S extends z.ZodType>(def: {
     input: def.input,
     read_only: def.read_only,
     concurrency_safe: def.concurrency_safe,
+    edits_files: def.edits_files,
     async run(input, ctx) {
       const parsed = def.input.safeParse(input)
       if (!parsed.success) {

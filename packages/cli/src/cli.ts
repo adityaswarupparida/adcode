@@ -1,27 +1,20 @@
-// The terminal front end. It only reads the engine's events and answers its
-// permission prompt — it never reaches into the engine.
+// The terminal entry point. It wires a session controller and hands it to a front
+// end: the Ink TUI on a terminal, a line REPL when piped, or a headless `-p` run.
+// Front ends only send commands and render events; the controller owns the session.
 
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createInterface, type Interface } from "node:readline/promises"
 import {
-  run,
-  createPermissionEngine,
-  defaultPolicy,
-  resolveProvider,
-  createOllamaProvider,
+  createSessionController,
+  providerFor,
   ModelsConfig,
   DEFAULT_MODELS_CONFIG,
   createSqliteStore,
   createFileState,
   buildRepoMap,
   createFileLogger,
-  replayContext,
-  compact,
-  contextBudget,
-  estimateTokens,
-  renderSummary,
-  COMPACTION_EVENT,
+  openCheckpoints,
   bash,
   read,
   write,
@@ -29,12 +22,10 @@ import {
   glob,
   grep,
   createTodoTool,
+  type SessionController,
   type SessionMeta,
-  type SessionStore,
-  type LoopDeps,
 } from "@adcode/core"
-import type { Summary } from "@adcode/core"
-import type { Message, EngineEvent, TurnResult } from "@adcode/protocol"
+import { PERMISSION_MODES, type PermissionMode, type SessionEvent } from "@adcode/protocol"
 import { findJsonError, type JsonError } from "./json-error"
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`
@@ -68,18 +59,20 @@ function createSpinner() {
   }
 }
 
+type Spinner = ReturnType<typeof createSpinner>
+
 async function main() {
   const cwd = process.cwd()
   const store = createSqliteStore(join(homedir(), ".adcode", "sessions.db"))
 
   const config = await loadModelsConfig()
-  if (!config) {
+  const mode = parseMode(flagValue("--mode"))
+  if (!config || !mode) {
     store.close()
     return
   }
-  let model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
-  // A configured model uses its settings; any other name is an ad-hoc Ollama model.
-  const provider = config.models[model] ? resolveProvider(config, model) : createOllamaProvider({ model })
+  const model = flagValue("--model") ?? process.env.ADCODE_MODEL ?? config.default
+  const provider = providerFor(config, model)
 
   // Catch a missing model or a down server at the door, not on the first turn.
   const preflight = await provider.preflight?.()
@@ -89,167 +82,258 @@ async function main() {
     return
   }
 
-  const instructions = await loadInstructions(cwd)
-  const repo_map = await buildRepoMap(cwd)
   // One JSONL log per launch, so a run's calls are all in one greppable file.
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-  const logger = createFileLogger(join(homedir(), ".adcode", "logs", `${stamp}.jsonl`))
-
-  // Everything the loop needs except the permission engine, which each renderer
-  // supplies so its prompt renders in the right place.
-  const baseDeps = {
+  const controller = createSessionController({
+    deps: {
+      store,
+      tools: [bash, read, write, edit, glob, grep, createTodoTool()],
+      cwd,
+      files: createFileState(),
+      instructions: await loadInstructions(cwd),
+      repo_map: await buildRepoMap(cwd),
+      logger: createFileLogger(join(homedir(), ".adcode", "logs", `${stamp}.jsonl`)),
+    },
+    models: config,
+    model,
     provider,
-    store,
-    tools: [bash, read, write, edit, glob, grep, createTodoTool()],
-    cwd,
-    files: createFileState(),
-    instructions,
-    repo_map,
-    logger,
-  }
+    mode,
+    checkpoints: await openCheckpoints(cwd),
+  })
 
-  // An interactive terminal gets the Ink TUI; piped / non-TTY keeps the readline
-  // renderer for scripting. The TUI is loaded lazily so it (and Ink) only load here.
-  // It prints its own banner, so the header below stays on the non-TTY path.
-  if (process.stdout.isTTY) {
-    const { runTui } = await import("@adcode/tui")
-    await runTui({ deps: baseDeps, policy: defaultPolicy, model, session: { id: undefined, messages: [], summary: null } })
+  const prompt = await headlessPrompt()
+  if (prompt !== undefined) {
+    process.exitCode = await runHeadless(controller, prompt, process.argv.includes("--json"))
     store.close()
     return
   }
 
-  const window = provider.context_size ? ` · ${Math.round(provider.context_size / 1024)}K context` : ""
-  console.log(dim(`adcode · ${model}${window} · ${cwd}`))
+  // An interactive terminal gets the Ink TUI, loaded lazily so Ink only loads here.
+  // Until it has a picker, --resume there continues the most recent session.
+  if (process.stdout.isTTY) {
+    const latest = process.argv.includes("--resume")
+      ? (await controller.listSessions()).find((session) => session.cwd === cwd)
+      : undefined
+    const { runTui } = await import("@adcode/tui")
+    await runTui({ controller, resume: latest?.id })
+    store.close()
+    return
+  }
+
+  await runRepl(controller, config)
+  store.close()
+}
+
+// The prompt for a headless run: `-p "task"`, or piped stdin after a bare `-p`.
+async function headlessPrompt(): Promise<string | undefined> {
+  const index = process.argv.indexOf("-p")
+  if (index < 0) return undefined
+  const value = process.argv[index + 1]
+  if (value && !value.startsWith("--")) return value
+  return process.stdin.isTTY ? "" : await Bun.stdin.text()
+}
+
+// Runs one prompt to completion with no one to ask: permission asks are denied,
+// so a run that needs edits or bash must pass --mode. Text goes to stdout and
+// progress to stderr; --json prints every event as a line of JSON instead.
+// Returns the process exit code.
+async function runHeadless(controller: SessionController, prompt: string, json: boolean): Promise<number> {
+  if (!prompt.trim()) {
+    console.error(red("-p needs a prompt: adcode -p \"task\", or pipe one in"))
+    return 2
+  }
+  let failed = false
+  controller.subscribe((event) => {
+    if (event.type === "permission_request") controller.resolvePermission(event.id, "deny")
+    if (event.type === "error" || (event.type === "turn_end" && event.reason === "error")) failed = true
+    if (json) return void process.stdout.write(`${JSON.stringify(event)}\n`)
+
+    if (event.type === "text") process.stdout.write(event.text)
+    if (event.type === "tool_use") process.stderr.write(dim(`⏺ ${event.name}(${JSON.stringify(event.input)})\n`))
+    if (event.type === "permission_request") {
+      process.stderr.write(red(`✗ denied ${event.tool}: pass --mode accept_edits or --mode full_access to allow it\n`))
+    }
+    if (event.type === "notice") process.stderr.write(dim(`· ${event.text}\n`))
+    if (event.type === "error") process.stderr.write(red(`✗ ${event.message}\n`))
+  })
+  controller.send(prompt)
+  await controller.idle()
+  if (!json) process.stdout.write("\n")
+  return failed ? 1 : 0
+}
+
+// The line REPL, for a non-TTY stdin/stdout.
+async function runRepl(controller: SessionController, config: ModelsConfig) {
+  const state = controller.state()
+  const window = state.context_size ? ` · ${Math.round(state.context_size / 1024)}K context` : ""
+  console.log(dim(`adcode · ${state.model}${window} · ${process.cwd()}`))
 
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   const spinner = createSpinner()
-  const deps = {
-    ...baseDeps,
-    permission: createPermissionEngine(defaultPolicy, async (tool, input) => {
-      spinner.stop()
-      const answer = await rl.question(dim(`allow ${tool.name}(${JSON.stringify(input)})? [y/N] `))
-      return answer.trim().toLowerCase() === "y" ? "allow" : "deny"
-    }),
-  }
+  controller.subscribe(createRenderer(spinner))
+  // A permission ask arrives mid-turn; answering it resumes the turn.
+  controller.subscribe((event) => {
+    if (event.type !== "permission_request") return
+    spinner.stop()
+    void rl.question(dim(`allow ${event.tool}(${JSON.stringify(event.input)})? [y]es / [a]lways / [N]o `)).then((answer) => {
+      const choice = answer.trim().toLowerCase()
+      controller.resolvePermission(event.id, choice === "y" ? "allow" : choice === "a" ? "always" : "deny")
+    })
+  })
 
-  const resumed = process.argv.includes("--resume") ? await pickSession(rl, store) : undefined
-  let session_id = resumed?.id
-  const restored = resumed ? replayContext(await store.read_events(resumed.id)) : { summary: null, messages: [] }
-  let messages: Message[] = restored.messages
-  let summary: Summary | null = restored.summary
-  if (resumed) console.log(dim(`resumed "${resumed.title}" (${messages.length} messages)`))
+  if (process.argv.includes("--resume")) await pickAndResume(rl, controller)
 
   while (true) {
-    console.log(statusLine(model, summary, messages, deps.provider.context_size))
+    console.log(statusLine(controller))
     const input = await askLine(rl)
     if (input === null) break
     const trimmed = input.trim()
     if (trimmed === "/exit") break
     if (!trimmed) continue
-
-    if (trimmed === "/clear") {
-      session_id = undefined
-      messages = []
-      summary = null
-      console.log(dim("context cleared — a new session starts on your next message"))
+    if (trimmed.startsWith("/")) {
+      await runCommand(trimmed, controller, config, rl, spinner)
       continue
     }
 
-    if (trimmed === "/compact") {
-      ;({ messages, summary } = await runCompact(deps, session_id, messages, summary, spinner))
-      continue
-    }
-
-    if (trimmed === "/help") {
-      const commands: [string, string][] = [
-        ["/help", "show this help"],
-        ["/clear", "clear the context and start a new session"],
-        ["/compact", "fold the history into a summary"],
-        ["/model", "list models, or /model <name> to switch"],
-        ["/sessions", "list recent sessions"],
-        ["/resume", "resume a previous session"],
-        ["/exit", "exit"],
-      ]
-      console.log("")
-      for (const [name, description] of commands)
-        console.log(`  ${cyan(name.padEnd(10))} ${dim(description)}`)
-      console.log("")
-      continue
-    }
-
-    if (trimmed === "/model" || trimmed.startsWith("/model ")) {
-      const name = trimmed.slice("/model".length).trim()
-      if (!name) {
-        listModels(config, model)
-        continue
-      }
-      // Same config-vs-ad-hoc resolution as startup.
-      const next = config.models[name] ? resolveProvider(config, name) : createOllamaProvider({ model: name })
-      const check = await next.preflight?.()
-      if (check && !check.ok) {
-        console.log(red(check.message))
-        continue
-      }
-      deps.provider = next
-      model = name
-      const win = next.context_size ? ` · ${Math.round(next.context_size / 1024)}K context` : ""
-      console.log(dim(`switched to ${model}${win}`))
-      continue
-    }
-
-    if (trimmed === "/sessions") {
-      await listRecentSessions(store)
-      continue
-    }
-
-    if (trimmed === "/resume") {
-      const picked = await pickSession(rl, store)
-      if (picked) {
-        session_id = picked.id
-        ;({ messages, summary } = replayContext(await store.read_events(picked.id)))
-        console.log(dim(`resumed "${picked.title}" (${messages.length} messages)`))
-      }
-      continue
-    }
-
-    // Create the session lazily so its title is the first thing the user asked.
-    if (!session_id) session_id = await store.create_session({ title: input.slice(0, 60), cwd })
-    // Persist the user turn so replay (and any compaction during it) sees it.
-    const user_message: Message = { role: "user", content: [{ type: "text", text: input }] }
-    await store.append_event(session_id, "message", user_message)
-    messages.push(user_message)
-
-    // Ctrl-C aborts the in-flight turn, not the process.
-    const controller = new AbortController()
-    const onInterrupt = () => controller.abort()
+    // Ctrl-C interrupts the turn, not the process.
+    const onInterrupt = () => controller.interrupt()
     rl.once("SIGINT", onInterrupt)
-
-    let result: TurnResult
-    try {
-      result = await render(run({ session_id, messages, summary, deps, signal: controller.signal }), spinner)
-    } catch (error) {
-      // A stray throw (e.g. an abort during compaction) must not crash the REPL.
-      spinner.stop()
-      if (controller.signal.aborted) result = { reason: "aborted" }
-      else {
-        console.log(red(`\n✗ ${error instanceof Error ? error.message : String(error)}`))
-        result = { reason: "error", error: "unknown" }
-      }
-    } finally {
-      rl.off("SIGINT", onInterrupt)
-    }
-
-    // Carry forward exactly what the store recorded for the turn, including any
-    // compaction boundary written during it.
-    const next = replayContext(await store.read_events(session_id))
-    messages = next.messages
-    summary = next.summary
-
-    if (result.reason === "aborted") console.log(dim("\n[interrupted]"))
+    spinner.start()
+    controller.send(input)
+    await controller.idle()
+    spinner.stop()
+    rl.off("SIGINT", onInterrupt)
   }
-
   rl.close()
-  store.close()
+}
+
+const COMMANDS: [string, string][] = [
+  ["/help", "show this help"],
+  ["/clear", "clear the context and start a new session"],
+  ["/compact", "fold the history into a summary"],
+  ["/model", "list models, or /model <name> to switch"],
+  ["/mode", `show the permission mode, or /mode <${PERMISSION_MODES.join("|")}>`],
+  ["/sessions", "list recent sessions"],
+  ["/resume", "resume a previous session"],
+  ["/exit", "exit"],
+]
+
+async function runCommand(command: string, controller: SessionController, config: ModelsConfig, rl: Interface, spinner: Spinner) {
+  const [name = "", ...rest] = command.split(/\s+/)
+  const argument = rest.join(" ")
+  if (name === "/help") {
+    console.log("")
+    for (const [command_name, description] of COMMANDS) console.log(`  ${cyan(command_name.padEnd(10))} ${dim(description)}`)
+    return console.log("")
+  }
+  if (name === "/clear") return controller.clear()
+  if (name === "/compact") {
+    spinner.start()
+    await controller.compact()
+    return spinner.stop()
+  }
+  if (name === "/model") {
+    if (!argument) return listModels(config, controller.state().model)
+    return void (await controller.setModel(argument))
+  }
+  if (name === "/mode") {
+    if (!argument) return console.log(dim(`permission mode: ${controller.state().mode}`))
+    const mode = parseMode(argument)
+    if (mode) controller.setMode(mode)
+    return
+  }
+  if (name === "/sessions") return void (await listRecentSessions(controller))
+  if (name === "/resume") return pickAndResume(rl, controller)
+  console.log(dim(`unknown command ${name} — /help lists them`))
+}
+
+// Prints engine and session events as they stream, keeping the spinner off any
+// line that has text on it.
+function createRenderer(spinner: Spinner) {
+  // The spinner clears its whole line when it stops, so it may only run when the
+  // cursor sits on a clean line — never mid-stream, where it would erase text.
+  let line_clean = true
+  let thinking = false
+  return (event: SessionEvent) => {
+    spinner.stop()
+    // Start the answer on its own line so it doesn't run on from the reasoning.
+    if (thinking && event.type === "text") process.stdout.write("\n")
+    thinking = event.type === "thinking"
+
+    switch (event.type) {
+      case "thinking":
+        process.stdout.write(dim(event.text))
+        line_clean = false
+        break
+      case "text":
+        process.stdout.write(event.text)
+        line_clean = false
+        break
+      case "tool_use":
+        // Show edits and writes as a +/- diff so the change is legible before it
+        // runs; other tools print their arguments as a one-liner.
+        if (event.name === "edit" || event.name === "write") renderDiff(event.name, event.input)
+        else console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
+        line_clean = true
+        break
+      case "tool_result":
+        console.log(dim(`  ↳ ${preview(event.output, event.is_error)}`))
+        line_clean = true
+        break
+      case "notice":
+        console.log(dim(`\n· ${event.text}`))
+        line_clean = true
+        break
+      case "error":
+        console.log(red(`\n✗ ${event.message}`))
+        line_clean = true
+        break
+      case "turn_end":
+        process.stdout.write("\n")
+        if (event.reason === "aborted") console.log(dim("[interrupted]"))
+        console.log(dim(`  ${formatDuration(event.duration_ms)} · ${formatTokens(event.tokens)} tokens`))
+        line_clean = true
+        break
+      case "turn_diff":
+        console.log(dim(`  changed ${describeChanges(event.files)}`))
+        line_clean = true
+        break
+      case "queue":
+        if (event.items.length > 0) console.log(dim(`  queued: ${event.items.length}`))
+        line_clean = true
+        break
+      case "session":
+        console.log(dim(event.id ? `resumed "${event.title}" (${event.messages.length} messages)` : "context cleared — a new session starts on your next message"))
+        line_clean = true
+        break
+      case "model":
+        console.log(dim(`switched to ${event.name}${event.context_size ? ` · ${Math.round(event.context_size / 1024)}K context` : ""}`))
+        line_clean = true
+        break
+      case "mode":
+        console.log(dim(`permission mode: ${event.mode}`))
+        line_clean = true
+        break
+      default:
+        // Nothing to print; the cursor is where it was.
+        break
+    }
+    if (line_clean && event.type !== "status") spinner.start()
+    if (event.type === "status" && !event.running) spinner.stop()
+  }
+}
+
+function describeChanges(files: { path: string; added: number; removed: number }[]): string {
+  const added = files.reduce((total, file) => total + file.added, 0)
+  const removed = files.reduce((total, file) => total + file.removed, 0)
+  return `${files.length} file${files.length === 1 ? "" : "s"} (${green(`+${added}`)} ${red(`-${removed}`)})`
+}
+
+function parseMode(value: string | undefined): PermissionMode | undefined {
+  if (value === undefined) return "ask"
+  const mode = PERMISSION_MODES.find((candidate) => candidate === value)
+  if (!mode) console.log(red(`unknown permission mode '${value}' — use one of ${PERMISSION_MODES.join(", ")}`))
+  return mode
 }
 
 // Load AGENTS.md standing instructions from the working directory. They ride in
@@ -264,45 +348,6 @@ async function loadInstructions(cwd: string): Promise<string | undefined> {
     console.log(dim(`note: AGENTS.md is ~${Math.round(text.length / 4096)}K tokens and stays in context every turn`))
   }
   return text
-}
-
-// /compact: records the boundary so the next turn (and any resume) starts from the summary.
-async function runCompact(
-  deps: LoopDeps,
-  session_id: string | undefined,
-  messages: Message[],
-  summary: Summary | null,
-  spinner: Spinner,
-): Promise<{ messages: Message[]; summary: Summary | null }> {
-  if (!session_id) {
-    console.log(dim("nothing to compact yet"))
-    return { messages, summary }
-  }
-  const budget = contextBudget(deps)
-  if (!budget) {
-    console.log(dim("compaction is unavailable for this provider"))
-    return { messages, summary }
-  }
-  const pinned = summary?.pinned ?? firstUserText(messages)
-  spinner.start()
-  const result = await compact(deps.provider, summary, messages, budget, pinned, new AbortController().signal)
-  spinner.stop()
-  if (!result) {
-    console.log(dim("not enough history to compact"))
-    return { messages, summary }
-  }
-  await deps.store.append_event(session_id, COMPACTION_EVENT, { summary: result.summary, kept: result.messages })
-  console.log(dim("compacted context"))
-  return { messages: result.messages, summary: result.summary }
-}
-
-function firstUserText(messages: Message[]): string {
-  for (const message of messages) {
-    if (message.role !== "user") continue
-    const block = message.content.find((item) => item.type === "text")
-    if (block && block.type === "text") return block.text
-  }
-  return ""
 }
 
 // Load the model registry from ~/.adcode/models.json. A missing file uses the
@@ -377,8 +422,8 @@ function listModels(config: ModelsConfig, current: string) {
 
 // Newest first, numbered for selection; returns the list so a caller can resolve
 // a picked number against it.
-async function listRecentSessions(store: SessionStore): Promise<SessionMeta[]> {
-  const sessions = (await store.list_sessions()).slice(0, 10)
+async function listRecentSessions(controller: SessionController): Promise<SessionMeta[]> {
+  const sessions = (await controller.listSessions()).slice(0, 10)
   if (sessions.length === 0) {
     console.log(dim("no sessions yet"))
     return []
@@ -388,74 +433,13 @@ async function listRecentSessions(store: SessionStore): Promise<SessionMeta[]> {
   return sessions
 }
 
-async function pickSession(rl: Interface, store: SessionStore): Promise<SessionMeta | undefined> {
-  const sessions = await listRecentSessions(store)
-  if (sessions.length === 0) return undefined
+async function pickAndResume(rl: Interface, controller: SessionController) {
+  const sessions = await listRecentSessions(controller)
+  if (sessions.length === 0) return
   const answer = await rl.question(dim("resume which? [1] "))
   const choice = (Number.parseInt(answer.trim(), 10) || 1) - 1
-  return sessions[choice] ?? sessions[0]
-}
-
-type Spinner = ReturnType<typeof createSpinner>
-
-async function render(turn: AsyncGenerator<EngineEvent, TurnResult>, spinner: Spinner) {
-  // The spinner clears its whole line when it stops, so it may only run when the
-  // cursor sits on a clean line — never mid-stream, where it would erase text.
-  let line_clean = true
-  let thinking = false
-  spinner.start()
-  let value = await turn.next()
-  while (!value.done) {
-    spinner.stop()
-    const event = value.value
-
-    // Start the answer on its own line so it doesn't run on from the reasoning.
-    if (thinking && event.type === "text") process.stdout.write("\n")
-    thinking = event.type === "thinking"
-
-    switch (event.type) {
-      case "thinking":
-        process.stdout.write(dim(event.text))
-        line_clean = false
-        break
-      case "text":
-        process.stdout.write(event.text)
-        line_clean = false
-        break
-      case "tool_use":
-        // Show edits and writes as a +/- diff so the change is legible before it
-        // runs; other tools print their arguments as a one-liner.
-        if (event.name === "edit" || event.name === "write") renderDiff(event.name, event.input)
-        else console.log(dim(`\n⏺ ${event.name}(${JSON.stringify(event.input)})`))
-        line_clean = true
-        break
-      case "tool_result":
-        console.log(dim(`  ↳ ${preview(event.output, event.is_error)}`))
-        line_clean = true
-        break
-      case "notice":
-        console.log(dim(`\n· ${event.text}`))
-        line_clean = true
-        break
-      case "error":
-        console.log(red(`\n✗ ${event.message}`))
-        line_clean = true
-        break
-      case "turn_end":
-        process.stdout.write("\n")
-        console.log(dim(`  ${formatDuration(event.duration_ms)} · ${formatTokens(event.tokens)} tokens`))
-        line_clean = true
-        break
-      default:
-        // message, turn_start, permission: nothing to render, cursor unchanged
-        break
-    }
-
-    if (line_clean) spinner.start()
-    value = await turn.next()
-  }
-  spinner.stop()
-  return value.value
+  const picked = sessions[choice] ?? sessions[0]
+  if (picked) await controller.resume(picked.id)
 }
 
 const MAX_DIFF_LINES = 30
@@ -489,12 +473,15 @@ function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : `${tokens}`
 }
 
-// A one-line status shown before each prompt: the active model and how full the
-// context is against the model's window.
-function statusLine(model: string, summary: Summary | null, messages: Message[], window?: number): string {
-  const used = estimateTokens(summary ? [renderSummary(summary), ...messages] : messages)
-  if (!window) return dim(`${model} · ${formatTokens(used)} tokens`)
-  return dim(`${model} · ${formatTokens(used)}/${Math.round(window / 1024)}K (${Math.round((used / window) * 100)}% used)`)
+// A one-line status shown before each prompt: the active model, the permission
+// mode when it isn't the default, and how full the context is.
+function statusLine(controller: SessionController): string {
+  const state = controller.state()
+  const mode = state.mode === "ask" ? "" : ` · ${state.mode}`
+  const used = state.context_tokens
+  if (!state.context_size) return dim(`${state.model}${mode} · ${formatTokens(used)} tokens`)
+  const window = Math.round(state.context_size / 1024)
+  return dim(`${state.model}${mode} · ${formatTokens(used)}/${window}K (${Math.round((used / state.context_size) * 100)}% used)`)
 }
 
 function formatDuration(ms: number): string {

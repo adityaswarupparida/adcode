@@ -135,6 +135,15 @@ async function* streamMessage(
   }
 
   const message = await stream.finalMessage()
+  yield {
+    type: "usage",
+    usage: {
+      input_tokens: message.usage.input_tokens,
+      output_tokens: message.usage.output_tokens,
+      cache_read_tokens: message.usage.cache_read_input_tokens ?? 0,
+      cache_write_tokens: message.usage.cache_creation_input_tokens ?? 0,
+    },
+  }
   if (message.stop_reason === "refusal") {
     const category = message.stop_details?.category
     yield { type: "error", kind: "unknown", message: `Claude declined to continue${category ? ` (${category})` : ""}` }

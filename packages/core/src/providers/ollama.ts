@@ -97,6 +97,11 @@ async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSigna
       }
 
       if (frame.done) {
+        // Ollama counts only the prompt tokens it evaluated, so a reused prefix is left out.
+        yield {
+          type: "usage",
+          usage: { input_tokens: frame.prompt_eval_count ?? 0, output_tokens: frame.eval_count ?? 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+        }
         yield { type: "done", stop_reason: call_index > 0 ? "tool_use" : "end_turn" }
         return
       }
@@ -111,6 +116,8 @@ type OllamaFrame = {
     tool_calls?: { function: { name: string; arguments?: Record<string, unknown> } }[]
   }
   done?: boolean
+  prompt_eval_count?: number
+  eval_count?: number
 }
 
 function parseFrame(line: string): OllamaFrame | undefined {

@@ -99,3 +99,8 @@ export function resolveProvider(config: ModelsConfig, name = config.default): Mo
     context_size: model.context_size,
   })
 }
+
+// A configured model uses its settings; any other name is taken as a local Ollama model.
+export function providerFor(config: ModelsConfig, name: string): ModelProvider {
+  return config.models[name] ? resolveProvider(config, name) : createOllamaProvider({ model: name })
+}

@@ -9,8 +9,10 @@ Bun workspaces under `packages/`, dependencies flow one way:
 
 - `@adcode/protocol` — the wire contract (`Message`, content blocks, `EngineEvent`). Depends on nothing.
 - `@adcode/core` — the engine: agent loop, providers, tools, session store, permission engine, context
-  management. Depends on protocol.
-- `@adcode/cli` — the terminal front end: a REPL that consumes the engine's event stream.
+  management, and the session controller that front ends drive. Depends on protocol.
+- `@adcode/tui` — the Ink terminal UI, a client of the session controller.
+- `@adcode/cli` — the entry point: wires the controller and picks the TUI, a line REPL, or a headless
+  `-p` run.
 
 Ports and adapters: `core` owns the interfaces (`ModelProvider`, `Tool`, `SessionStore`,
 `PermissionEngine`); adapters implement them. The loop is an async generator emitting typed events; it

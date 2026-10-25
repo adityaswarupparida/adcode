@@ -24,7 +24,7 @@ export function createTodoTool(): Tool {
     concurrency_safe: false,
     async run(input) {
       items = input.items
-      return { output: render(items), is_error: false }
+      return { output: render(items), is_error: false, display: { kind: "todo", items } }
     },
   })
 }

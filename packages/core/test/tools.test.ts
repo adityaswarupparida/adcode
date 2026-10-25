@@ -41,6 +41,28 @@ test("read unlocks edit, and edit replaces the string", async () => {
   expect(await Bun.file(join(root, "f.txt")).text()).toBe("hello there")
 })
 
+test("edit returns a diff display of the change for the screen", async () => {
+  const root = tempRoot()
+  writeFileSync(join(root, "f.txt"), "a\nb\nc\n")
+  const c = ctx(root)
+  await read.run({ path: "f.txt" }, c)
+  const result = await edit.run({ path: "f.txt", old_string: "b", new_string: "B" }, c)
+  expect(result.display).toEqual({
+    kind: "diff",
+    path: "f.txt",
+    hunks: [{ old_start: 1, new_start: 1, lines: [" a", "-b", "+B", " c"] }],
+    added: 1,
+    removed: 1,
+  })
+})
+
+test("read on a directory says so instead of reporting a missing file", async () => {
+  const root = tempRoot()
+  mkdirSync(join(root, "src"))
+  const result = await read.run({ path: "src" }, ctx(root))
+  expect(result).toEqual({ output: "src is a directory; use glob to list its files", is_error: true })
+})
+
 test("read numbers each line so the model can cite and target edits", async () => {
   const root = tempRoot()
   writeFileSync(join(root, "f.txt"), "first\nsecond\nthird")

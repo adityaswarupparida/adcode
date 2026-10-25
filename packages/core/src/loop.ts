@@ -1,4 +1,4 @@
-import type { ContentBlock, EngineEvent, TurnResult, Message, ToolResultBlock, ToolUseBlock } from "@adcode/protocol"
+import type { ContentBlock, EngineEvent, TurnResult, Message, ToolDisplay, ToolResultBlock, ToolUseBlock } from "@adcode/protocol"
 import { isToolUse } from "@adcode/protocol"
 import type { ModelProvider } from "./provider"
 import type { PermissionEngine } from "./permission"
@@ -180,10 +180,10 @@ export async function* run(params: RunParams): AsyncGenerator<EngineEvent, TurnR
         for (const event of item.events) yield event
         // Cap oversized output at ingestion so one big result can't blow the budget.
         const result = cap ? { ...item.result, output: capToolOutput(item.result.output, cap) } : item.result
-        observeChange(state, batch[index]!, result)
+        observeChange(state, batch[index]!, result, deps.tools)
         log({ kind: "tool", name: batch[index]!.name, input: batch[index]!.input, is_error: result.is_error, output_chars: result.output.length })
         results.push(result)
-        yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error }
+        yield { type: "tool_result", tool_use_id: result.tool_use_id, output: result.output, is_error: result.is_error, display: item.display }
       }
     }
 
@@ -264,7 +264,7 @@ function textLength(message: Message): number {
   return message.content.reduce((total, block) => (block.type === "text" ? total + block.text.length : total), 0)
 }
 
-function firstUserText(messages: Message[]): string {
+export function firstUserText(messages: Message[]): string {
   for (const message of messages) {
     if (message.role !== "user") continue
     const text = message.content.find((block) => block.type === "text")
@@ -323,6 +323,11 @@ async function* streamAssistant(
       yield { type: "tool_use", id: event.id, name: event.name, input: event.input } as EngineEvent
       continue
     }
+    if (event.type === "usage") {
+      log({ kind: "usage", ...event.usage })
+      yield { type: "usage", usage: event.usage } as EngineEvent
+      continue
+    }
     if (event.type === "error") {
       log({ kind: "response", duration_ms: Date.now() - started, error: event.kind, message: event.message })
       return { content: [], error: event.kind, message: event.message }
@@ -343,11 +348,11 @@ async function* streamAssistant(
 // change, as opposed to inspecting or running the program.
 const VERIFICATION = /\b(test|tests|build|tsc|typecheck|type-check|lint|vitest|jest|pytest|rspec|cargo (test|build|check)|go (test|build|vet)|make)\b/
 
-// Update the change/verify flags from one tool result: a successful write or edit
-// counts as a change, a test/build command as a verification.
-function observeChange(state: State, tool_use: ToolUseBlock, result: ToolResultBlock) {
+// Update the change/verify flags from one tool result: a successful file-editing
+// tool counts as a change, a test/build command as a verification.
+function observeChange(state: State, tool_use: ToolUseBlock, result: ToolResultBlock, tools: Tool[]) {
   if (result.is_error) return
-  if (tool_use.name === "write" || tool_use.name === "edit") state.changed_files = true
+  if (findTool(tools, tool_use.name)?.edits_files) state.changed_files = true
   if (tool_use.name === "bash") {
     const command = tool_use.input.command
     if (typeof command === "string" && VERIFICATION.test(command)) state.ran_verification = true
@@ -377,7 +382,7 @@ function continuationNudge(state: State, assistant: Message): Continuation | nul
   return null
 }
 
-type ResolvedTool = { events: EngineEvent[]; result: ToolResultBlock }
+type ResolvedTool = { events: EngineEvent[]; result: ToolResultBlock; display?: ToolDisplay }
 
 // Run one tool call through the permission gate and its own error boundary,
 // collecting its events so a parallel batch can emit them in order.
@@ -399,6 +404,7 @@ async function resolveToolUse(deps: LoopDeps, tool_use: ToolUseBlock, signal: Ab
   return {
     events: [{ type: "permission", tool: tool.name, verdict: "allow" }],
     result: { type: "tool_result", tool_use_id: tool_use.id, output: result.output, is_error: result.is_error },
+    display: result.display,
   }
 }
 

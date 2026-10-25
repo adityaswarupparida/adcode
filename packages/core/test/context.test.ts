@@ -203,13 +203,13 @@ test("run leads with the system prompt, then standing instructions", async () =>
   const systemText = captured
     .filter((message) => message.role === "system")
     .map((message) => (message.content[0] as { text: string }).text)
-  expect(systemText[0]).toContain("You are adcode")
+  expect(systemText[0]).toContain("You are Ade")
   expect(systemText[0]).toContain("Working directory:")
   expect(systemText.some((body) => body.includes("ALWAYS run tests"))).toBe(true)
 })
 
 // A tool that succeeds without touching the filesystem, so a scripted turn can
-// exercise the loop's change/verify tracking by name alone.
+// exercise the loop's change/verify tracking. "edit" claims to edit files.
 const okTool = (name: string) =>
   defineTool({
     name,
@@ -217,6 +217,7 @@ const okTool = (name: string) =>
     input: z.object({ command: z.string().optional() }),
     read_only: true,
     concurrency_safe: false,
+    edits_files: name === "edit",
     async run() {
       return { output: "ok", is_error: false }
     },

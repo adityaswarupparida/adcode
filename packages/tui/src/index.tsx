@@ -1,29 +1,13 @@
-// The Ink renderer. It owns input and the permission prompt; the engine, loop, and
-// tools are untouched — this is a renderer, not an engine.
+// The Ink renderer. It sends commands to a session controller and renders the
+// events it emits; the session itself lives in the controller.
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
-import {
-  run,
-  createPermissionEngine,
-  replayContext,
-  estimateTokens,
-  renderSummary,
-  type LoopDeps,
-  type PermissionPolicy,
-  type Tool,
-  type Summary,
-} from "@adcode/core"
-import type { Message } from "@adcode/protocol"
+import type { SessionController } from "@adcode/core"
+import type { Message, SessionEvent } from "@adcode/protocol"
 
-export type RunTuiParams = {
-  // Everything the loop needs except the permission engine, which the TUI supplies
-  // so the prompt renders in-app instead of on a readline.
-  deps: Omit<LoopDeps, "permission">
-  policy: PermissionPolicy
-  model: string
-  session: { id?: string; messages: Message[]; summary: Summary | null }
-}
+// `resume` is a session to load once the TUI is listening, so its history shows.
+export type RunTuiParams = { controller: SessionController; resume?: string }
 
 // One finished line of the transcript. The live streaming text is separate.
 type Block =
@@ -32,7 +16,7 @@ type Block =
   | { id: number; kind: "result"; text: string; is_error: boolean }
   | { id: number; kind: "stat"; duration_ms: number; tokens: number }
 
-type Pending = { tool: Tool; input: Record<string, unknown>; resolve: (answer: "allow" | "deny") => void }
+type PendingAsk = { id: string; tool: string; input: Record<string, unknown> }
 
 // Omit over a union keeps each variant's own fields (a plain Omit collapses to the
 // shared ones), so a block can be pushed without its id.
@@ -52,17 +36,18 @@ export async function runTui(params: RunTuiParams): Promise<void> {
   await app.waitUntilExit()
 }
 
-function App(params: RunTuiParams) {
+export function App({ controller, resume }: RunTuiParams) {
   const { exit } = useApp()
-  const [blocks, setBlocks] = useState<Block[]>(seedBlocks(params.session.messages))
+  const [blocks, setBlocks] = useState<Block[]>([])
   const [live, setLive] = useState<{ text: string; thinking: string }>({ text: "", thinking: "" })
   const [input, setInput] = useState("")
-  const [busy, setBusy] = useState(false)
-  const [pending, setPending] = useState<Pending | null>(null)
-  const [session, setSession] = useState(params.session)
+  const [busy, setBusy] = useState(controller.state().running)
+  const [pending, setPending] = useState<PendingAsk[]>([])
+  const [queue, setQueue] = useState<string[]>([])
+  // Bumped on events that change controller state (model, mode, context), so the footer re-reads it.
+  const [, setRevision] = useState(0)
 
-  const nextId = useRef(blocks.length)
-  const controller = useRef<AbortController | null>(null)
+  const nextId = useRef(0)
   const { stdout } = useStdout()
 
   // Spinner + elapsed timer for the activity line, ticking only while a turn runs.
@@ -76,100 +61,126 @@ function App(params: RunTuiParams) {
     return () => clearInterval(id)
   }, [busy])
 
-  const push = useCallback((block: NewBlock) => {
-    setBlocks((prev) => [...prev, { ...block, id: nextId.current++ } as Block])
-  }, [])
+  useEffect(() => {
+    const push = (...items: NewBlock[]) =>
+      setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
+    // Streaming text accumulates here and is pushed as one block when a tool call,
+    // notice, or the end of the turn interrupts it.
+    let text = ""
+    let thinking = ""
+    const flushText = () => {
+      if (text.trim()) push({ kind: "assistant", text: text.trim() })
+      text = ""
+      thinking = ""
+      setLive({ text: "", thinking: "" })
+    }
 
-  // The promise resolves from useInput, on the next keypress.
-  const asker = useCallback(
-    (tool: Tool, toolInput: Record<string, unknown>) =>
-      new Promise<"allow" | "deny">((resolve) => setPending({ tool, input: toolInput, resolve })),
-    [],
-  )
-  const deps: LoopDeps = useMemo(
-    () => ({ ...params.deps, permission: createPermissionEngine(params.policy, asker) }),
-    [params.deps, params.policy, asker],
-  )
-
-  const runTurn = useCallback(
-    async (text: string) => {
-      let session_id = session.id
-      if (!session_id) session_id = await params.deps.store.create_session({ title: text.slice(0, 60), cwd: params.deps.cwd })
-      const user_message: Message = { role: "user", content: [{ type: "text", text }] }
-      await params.deps.store.append_event(session_id, "message", user_message)
-      push({ kind: "user", text })
-
-      const signal = (controller.current = new AbortController()).signal
-      setBusy(true)
-      let acc = ""
-      let thinking = ""
-      const flushText = () => {
-        if (acc.trim()) push({ kind: "assistant", text: acc.trim() })
-        acc = ""
-        thinking = ""
-        setLive({ text: "", thinking: "" })
-      }
-
-      const generator = run({ session_id, messages: [...session.messages, user_message], summary: session.summary, deps, signal })
-      for (let step = await generator.next(); !step.done; step = await generator.next()) {
-        const event = step.value
+    const onEvent = (event: SessionEvent) => {
+      switch (event.type) {
         // Thinking arrives as per-token deltas: accumulate and show the whole chain
         // as it streams (Ink wraps it), so the start never scrolls out of view. It
         // clears once the answer text begins.
-        if (event.type === "thinking") { thinking += event.text; setLive((l) => ({ ...l, thinking })) }
-        else if (event.type === "text") { acc += event.text; thinking = ""; setLive((l) => ({ ...l, text: acc, thinking: "" })) }
-        else if (event.type === "tool_use") { flushText(); push({ kind: "tool", name: event.name, input: event.input }) }
-        else if (event.type === "tool_result") push({ kind: "result", text: preview(event.output), is_error: event.is_error })
-        else if (event.type === "notice") { flushText(); push({ kind: "notice", text: event.text }) }
-        else if (event.type === "error") { flushText(); push({ kind: "error", text: event.message }) }
-        else if (event.type === "turn_end") { flushText(); push({ kind: "stat", duration_ms: event.duration_ms, tokens: event.tokens }) }
+        case "thinking":
+          thinking += event.text
+          return setLive((current) => ({ ...current, thinking }))
+        case "text":
+          text += event.text
+          thinking = ""
+          return setLive({ text, thinking: "" })
+        case "user":
+          return push({ kind: "user", text: event.text })
+        case "tool_use":
+          flushText()
+          return push({ kind: "tool", name: event.name, input: event.input })
+        case "tool_result": {
+          const display = event.display
+          const summary = display?.kind === "diff" ? `${display.path} +${display.added} -${display.removed}` : preview(event.output)
+          return push({ kind: "result", text: event.is_error ? preview(event.output) : summary, is_error: event.is_error })
+        }
+        case "notice":
+          flushText()
+          return push({ kind: "notice", text: event.text })
+        case "error":
+          flushText()
+          return push({ kind: "error", text: event.message })
+        case "turn_end":
+          flushText()
+          if (event.reason === "aborted") push({ kind: "notice", text: "interrupted" })
+          return push({ kind: "stat", duration_ms: event.duration_ms, tokens: event.tokens })
+        case "turn_diff": {
+          const added = event.files.reduce((total, file) => total + file.added, 0)
+          const removed = event.files.reduce((total, file) => total + file.removed, 0)
+          const count = event.files.length
+          return push({ kind: "notice", text: `changed ${count} file${count === 1 ? "" : "s"} (+${added} -${removed})` })
+        }
+        case "permission_request":
+          return setPending((current) => [...current, { id: event.id, tool: event.tool, input: event.input }])
+        case "permission_resolved":
+          return setPending((current) => current.filter((ask) => ask.id !== event.id))
+        case "queue":
+          return setQueue(event.items)
+        case "status":
+          flushText()
+          setBusy(event.running)
+          return setRevision((revision) => revision + 1)
+        // <Static> can't erase what it printed, so a loaded session is appended
+        // under a divider rather than replacing the screen.
+        case "session":
+          flushText()
+          push(
+            { kind: "notice", text: event.id ? `resumed "${event.title}"` : "context cleared — a new session starts on your next message" },
+            ...historyBlocks(event.messages),
+          )
+          return setRevision((revision) => revision + 1)
+        case "model":
+          push({ kind: "notice", text: `switched to ${event.name}` })
+          return setRevision((revision) => revision + 1)
+        case "mode":
+          push({ kind: "notice", text: `permission mode: ${event.mode}` })
+          return setRevision((revision) => revision + 1)
       }
+    }
+    return controller.subscribe(onEvent)
+  }, [controller])
 
-      setLive({ text: "", thinking: "" })
-      setBusy(false)
-      controller.current = null
-      const next = replayContext(await params.deps.store.read_events(session_id))
-      setSession({ id: session_id, messages: next.messages, summary: next.summary })
-    },
-    [session, deps, params.deps, push],
-  )
+  // Runs after the subscription above, so the loaded history reaches the transcript.
+  useEffect(() => {
+    if (resume) void controller.resume(resume)
+  }, [controller, resume])
 
+  const ask = pending[0]
   useInput((ch, key) => {
-    // Permission prompt: y allows, anything else denies.
-    if (pending) {
-      pending.resolve(ch.toLowerCase() === "y" ? "allow" : "deny")
-      setPending(null)
+    // Permission prompt: y allows, a always allows, anything else denies.
+    if (ask) {
+      const choice = ch.toLowerCase()
+      controller.resolvePermission(ask.id, choice === "y" ? "allow" : choice === "a" ? "always" : "deny")
       return
     }
     if (key.ctrl && ch === "c") {
-      if (busy) controller.current?.abort()
+      if (busy) controller.interrupt()
       else exit()
       return
     }
-    if (busy) return
     if (key.return) {
       const text = input.trim()
       setInput("")
       if (!text) return
       if (text === "/exit") return exit()
-      if (text === "/clear") {
-        setBlocks([])
-        setSession({ id: undefined, messages: [], summary: null })
-        return
-      }
-      void runTurn(text)
+      if (text === "/clear") return controller.clear()
+      // Sent mid-turn, a message queues and runs once the turn ends.
+      controller.send(text)
       return
     }
     if (key.backspace || key.delete) return setInput((s) => s.slice(0, -1))
     if (ch && !key.ctrl && !key.meta) setInput((s) => s + ch)
   })
 
-  const used = estimateTokens(session.summary ? [renderSummary(session.summary), ...session.messages] : session.messages)
-  const window = params.deps.provider.context_size
+  const state = controller.state()
   const cols = stdout?.columns ?? 80
   const rule = "─".repeat(cols)
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
   const elapsed = busy ? Math.floor((Date.now() - startedAt.current) / 1000) : 0
+  const queued = queue.length > 0 ? ` · ${queue.length} queued` : ""
 
   // <Static> prints each finished item once into the terminal's scrollback and never
   // repaints it, so streaming can't make history flicker; only the small footer
@@ -191,13 +202,20 @@ function App(params: RunTuiParams) {
       <Box width={cols} justifyContent="space-between">
         <Text>
           {busy ? <Text color={ACCENT}>{frames[tick % frames.length]} working… </Text> : null}
-          <Text dimColor>{contextStatus(used, window)}{busy ? ` · ${elapsed}s` : ""}</Text>
+          <Text dimColor>
+            {contextStatus(state.context_tokens, state.context_size)}
+            {busy ? ` · ${elapsed}s` : ""}
+            {queued}
+          </Text>
         </Text>
-        <Text dimColor>{params.model}</Text>
+        <Text dimColor>
+          {state.mode === "ask" ? "" : `${state.mode} · `}
+          {state.model}
+        </Text>
       </Box>
       <Text dimColor>{rule}</Text>
-      {pending ? (
-        <Text color="yellow">{`allow ${pending.tool.name}(${JSON.stringify(pending.input)})? [y/N] `}</Text>
+      {ask ? (
+        <Text color="yellow">{`allow ${ask.tool}(${JSON.stringify(ask.input)})? [y]es / [a]lways / [N]o `}</Text>
       ) : (
         <Text>
           {"› "}
@@ -263,10 +281,16 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
   }
 })
 
-function seedBlocks(messages: Message[]): Block[] {
-  return messages.map((message, id) => {
-    const text = message.content.map((b) => (b.type === "text" ? b.text : "")).join("")
-    return { id, kind: message.role === "user" ? "user" : "assistant", text: message.role === "user" ? `› ${text}` : text }
+// A stored conversation as transcript blocks: what was said and which tools ran.
+function historyBlocks(messages: Message[]): NewBlock[] {
+  return messages.flatMap((message): NewBlock[] => {
+    if (message.role === "system") return []
+    return message.content.flatMap((block): NewBlock[] => {
+      if (block.type === "text" && block.text.trim()) return [{ kind: message.role === "user" ? "user" : "assistant", text: block.text.trim() }]
+      if (block.type === "tool_use") return [{ kind: "tool", name: block.name, input: block.input }]
+      if (block.type === "tool_result") return [{ kind: "result", text: preview(block.output), is_error: block.is_error }]
+      return []
+    })
   })
 }
 

@@ -90,6 +90,7 @@ test("a stream becomes thinking, a signed thinking block, text, and a parsed too
     { type: "thinking_block", block: { type: "thinking", text: "let me look", signature: "sig-1" } },
     { type: "text", text: "Reading the file" },
     { type: "tool_call", id: "toolu_1", name: "read", input: { path: "a.ts" } },
+    { type: "usage", usage: { input_tokens: 10, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 } },
     { type: "done", stop_reason: "tool_use" },
   ])
 })

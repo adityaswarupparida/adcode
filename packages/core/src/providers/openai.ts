@@ -1,7 +1,7 @@
 // Speaks to any OpenAI-compatible chat-completions endpoint: point `host` and
 // `api_key` at another backend to reuse it.
 
-import type { Message } from "@adcode/protocol"
+import type { Message, Usage } from "@adcode/protocol"
 import { isToolResult, isToolUse } from "@adcode/protocol"
 import type { ModelProvider, PreflightResult, ProviderEvent, ProviderRequest } from "../provider"
 
@@ -49,6 +49,8 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
         ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
         ...(config.max_tokens ? { max_tokens: config.max_tokens } : {}),
         stream: true,
+        // Asks for a final frame carrying the request's token counts.
+        stream_options: { include_usage: true },
       })
 
       // Retrying a 429, 5xx, or dropped connection is safe: nothing has streamed yet.
@@ -111,6 +113,7 @@ async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSigna
         yield { type: "error", kind: "malformed", message: "unparseable stream frame" }
         return
       }
+      if (frame.usage) yield { type: "usage", usage: toUsage(frame.usage) }
 
       const delta = frame.choices?.[0]?.delta
       // Reasoning models put their thoughts in `reasoning`; some servers use
@@ -132,6 +135,7 @@ type ToolCallParts = { id?: string; name?: string; arguments: string }
 type ToolCallFragment = { index: number; id?: string; function?: { name?: string; arguments?: string } }
 
 type StreamFrame = {
+  usage?: FrameUsage
   choices?: {
     delta?: {
       content?: string
@@ -140,6 +144,23 @@ type StreamFrame = {
       tool_calls?: ToolCallFragment[]
     }
   }[]
+}
+
+type FrameUsage = {
+  prompt_tokens?: number
+  completion_tokens?: number
+  prompt_tokens_details?: { cached_tokens?: number }
+}
+
+// prompt_tokens includes cached ones; split them out to match the other backends.
+function toUsage(usage: FrameUsage): Usage {
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? 0
+  return {
+    input_tokens: (usage.prompt_tokens ?? 0) - cached,
+    output_tokens: usage.completion_tokens ?? 0,
+    cache_read_tokens: cached,
+    cache_write_tokens: 0,
+  }
 }
 
 // The id and name arrive once; the arguments arrive as a growing string.
