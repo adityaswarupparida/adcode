@@ -30,13 +30,15 @@ const ProviderEntry = z.discriminatedUnion("type", [
 ])
 
 // `max_tokens` caps output per response (some free tiers need it); `effort` applies
-// to Anthropic models only.
+// to Anthropic models only; `stall_timeout_s` (OpenAI-compatible only) is how long a
+// request may receive nothing before it counts as stalled.
 const ModelEntry = z.object({
   provider: z.string(),
   model: z.string(),
   context_size: z.number().int().positive().optional(),
   max_tokens: z.number().int().positive().optional(),
   effort: z.enum(EFFORTS).optional(),
+  stall_timeout_s: z.number().positive().optional(),
 })
 
 export const ModelsConfig = z
@@ -81,6 +83,7 @@ export function resolveProvider(config: ModelsConfig, name = config.default): Mo
       host: provider.host,
       context_size: model.context_size,
       max_tokens: model.max_tokens,
+      stall_timeout_ms: model.stall_timeout_s ? model.stall_timeout_s * 1000 : undefined,
     })
   }
   if (provider.type === "anthropic") {

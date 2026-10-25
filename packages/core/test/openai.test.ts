@@ -151,3 +151,42 @@ test("a 5xx without Retry-After waits the backoff before retrying instead of ret
   expect(events).toContainEqual({ type: "text", text: "ok" })
   expect(sent[1]! - sent[0]!).toBeGreaterThanOrEqual(900)
 })
+
+async function collectWith(config: { stall_timeout_ms: number }): Promise<ProviderEvent[]> {
+  const provider = createOpenAIProvider({ model: "gpt-test", api_key: "test-key", ...config })
+  const events: ProviderEvent[] = []
+  for await (const event of provider.stream({ messages: [user], tools: [] }, signal)) events.push(event)
+  return events
+}
+
+test("a request that gets no reply is cancelled after the stall timeout and retried", async () => {
+  let calls = 0
+  globalThis.fetch = ((_url: string, init: { signal: AbortSignal }) => {
+    calls += 1
+    // The first request hangs until it is aborted; the retry answers.
+    if (calls === 1) {
+      return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted"))))
+    }
+    return Promise.resolve(new Response(OK_STREAM, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  }) as unknown as typeof fetch
+  const events = await collectWith({ stall_timeout_ms: 50 })
+  expect(calls).toBe(2)
+  expect(events).toContainEqual({ type: "text", text: "ok" })
+})
+
+test("a reply that stops mid-stream ends with a clear error instead of hanging", async () => {
+  globalThis.fetch = (async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // One frame, then silence: the stream never closes on its own.
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'))
+      },
+    })
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }) as unknown as typeof fetch
+  const events = await collectWith({ stall_timeout_ms: 50 })
+  expect(events).toEqual([
+    { type: "text", text: "partial" },
+    { type: "error", kind: "connection", message: "the model stopped responding for 0.05s mid-reply" },
+  ])
+})

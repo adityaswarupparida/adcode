@@ -14,6 +14,8 @@ export type OpenAIConfig = {
   // Some backends default this to the model's full window, which a free tier
   // can't afford (a 429 or credit error).
   max_tokens?: number
+  // How long the server may send nothing before the request counts as stalled.
+  stall_timeout_ms?: number
 }
 
 const DEFAULT_HOST = "https://api.openai.com/v1"
@@ -23,10 +25,14 @@ export const OPENAI_DEFAULT_CONTEXT_SIZE = 131_072
 
 const MAX_RETRIES = 2
 
+// Generous, because a reasoning model can think for a while before its first byte.
+const DEFAULT_STALL_TIMEOUT_MS = 45_000
+
 export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
   const host = config.host ?? DEFAULT_HOST
   const api_key = config.api_key
   const context_size = config.context_size ?? OPENAI_DEFAULT_CONTEXT_SIZE
+  const stall_ms = config.stall_timeout_ms ?? DEFAULT_STALL_TIMEOUT_MS
   return {
     name: `openai:${config.model}`,
     supports_tools: true,
@@ -53,32 +59,47 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
         stream_options: { include_usage: true },
       })
 
-      // Retrying a 429, 5xx, or dropped connection is safe: nothing has streamed yet.
+      // Retrying a 429, 5xx, stall, or dropped connection is safe: nothing has streamed yet.
       for (let attempt = 0; ; attempt++) {
         if (signal.aborted) return
-        const response = await fetch(`${host}/chat/completions`, { method: "POST", headers, body, signal }).catch(
-          (error) => error as Error,
-        )
+        const watchdog = createWatchdog(stall_ms)
+        const response = await fetch(`${host}/chat/completions`, {
+          method: "POST",
+          headers,
+          body,
+          signal: AbortSignal.any([signal, watchdog.signal]),
+        }).catch((error) => error as Error)
 
         if (response instanceof Error) {
-          if (attempt < MAX_RETRIES && !signal.aborted) {
+          watchdog.stop()
+          if (signal.aborted) return
+          if (attempt < MAX_RETRIES) {
             await sleep(backoffMs(attempt), signal)
             continue
           }
-          yield { type: "error", kind: "connection", message: `cannot reach the API: ${response.message}` }
+          const message = watchdog.fired()
+            ? `the model sent nothing for ${stall_ms / 1000}s, even after retrying`
+            : `cannot reach the API: ${response.message}`
+          yield { type: "error", kind: "connection", message }
           return
         }
         if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
+          watchdog.stop()
           response.body?.cancel()
           await sleep(retryAfterMs(response) ?? backoffMs(attempt), signal)
           continue
         }
         if (!response.ok || !response.body) {
+          watchdog.stop()
           yield { type: "error", kind: errorKind(response.status), message: await describeError(response) }
           return
         }
 
-        yield* parseStream(response.body, signal)
+        try {
+          yield* parseStream(response.body, signal, watchdog, stall_ms)
+        } finally {
+          watchdog.stop()
+        }
         return
       }
     },
@@ -86,15 +107,35 @@ export function createOpenAIProvider(config: OpenAIConfig): ModelProvider {
 }
 
 // Tool-call arguments arrive as string fragments across frames, keyed by index, so
-// they are accumulated and parsed once at the end.
-async function* parseStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<ProviderEvent> {
+// they are accumulated and parsed once at the end. A stall mid-reply ends the stream
+// with an error rather than a retry, which would repeat what was already shown.
+async function* parseStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  watchdog: Watchdog,
+  stall_ms: number,
+): AsyncGenerator<ProviderEvent> {
   const decoder = new TextDecoder()
   let buffer = ""
   const calls: ToolCallParts[] = []
+  const reader = body.getReader()
+  // Cancelling the reader settles a read that would otherwise wait forever.
+  watchdog.signal.addEventListener("abort", () => void reader.cancel().catch(() => undefined), { once: true })
 
-  for await (const chunk of body) {
+  while (true) {
+    const chunk = await reader.read().catch(() => undefined)
     if (signal.aborted) return
-    buffer += decoder.decode(chunk, { stream: true })
+    if (watchdog.fired()) {
+      yield { type: "error", kind: "connection", message: `the model stopped responding for ${stall_ms / 1000}s mid-reply` }
+      return
+    }
+    if (!chunk) {
+      yield { type: "error", kind: "connection", message: "the connection dropped mid-reply" }
+      return
+    }
+    if (chunk.done) break
+    watchdog.reset()
+    buffer += decoder.decode(chunk.value, { stream: true })
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
 
@@ -248,6 +289,23 @@ async function checkKey(host: string, api_key: string | undefined): Promise<Pref
 
 function errorKind(status: number): "connection" | "unknown" {
   return status >= 500 ? "connection" : "unknown"
+}
+
+type Watchdog = ReturnType<typeof createWatchdog>
+
+// Aborts its signal once `ms` pass without a reset.
+function createWatchdog(ms: number) {
+  const controller = new AbortController()
+  let timer = setTimeout(() => controller.abort(), ms)
+  return {
+    signal: controller.signal,
+    fired: () => controller.signal.aborted,
+    reset() {
+      clearTimeout(timer)
+      timer = setTimeout(() => controller.abort(), ms)
+    },
+    stop: () => clearTimeout(timer),
+  }
 }
 
 // Wait `ms`, resolving early if the turn is aborted so a retry backoff can't
