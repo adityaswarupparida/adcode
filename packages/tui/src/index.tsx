@@ -6,6 +6,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
 import type { SessionController } from "@adcode/core"
 import type { Message, SessionEvent, ToolDisplay } from "@adcode/protocol"
+import { markdownLines, type Span } from "./markdown"
 
 // `resume` is a session to load once the TUI is listening, so its history shows.
 // `show_thinking` starts with the model's reasoning visible; /thinking toggles it.
@@ -266,12 +267,12 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
     <>
       <Static items={history}>
         {(item) =>
-          item.kind === "banner" ? <Banner key="banner" cols={cols} /> : <BlockView key={item.id} block={item} cwd={state.cwd} />
+          item.kind === "banner" ? <Banner key="banner" cols={cols} /> : <BlockView key={item.id} block={item} cwd={state.cwd} cols={cols} />
         }
       </Static>
 
       {live.thinking && showThinking ? <Text dimColor>{live.thinking}</Text> : null}
-      {live.text ? <Text>{live.text}</Text> : null}
+      {live.text ? <Markdown text={live.text} width={cols} /> : null}
       {liveStep.length > 0 ? <StepLine calls={liveStep} cwd={state.cwd} /> : null}
 
       {/* Activity on the left, session state on the right, so the state never moves as activity comes and goes. */}
@@ -391,12 +392,12 @@ function Banner({ cols }: { cols: number }) {
   )
 }
 
-const BlockView = memo(function BlockView({ block, cwd }: { block: Block; cwd: string }) {
+const BlockView = memo(function BlockView({ block, cwd, cols }: { block: Block; cwd: string; cols: number }) {
   switch (block.kind) {
     case "user":
       return <Text color={ACCENT}>{"› " + block.text}</Text>
     case "assistant":
-      return <Text>{block.text}</Text>
+      return <Markdown text={block.text} width={cols} />
     case "thinking":
       return <Text dimColor>{block.text}</Text>
     case "step":
@@ -411,6 +412,42 @@ const BlockView = memo(function BlockView({ block, cwd }: { block: Block; cwd: s
       return <Text dimColor>{`  ${formatDuration(block.duration_ms)} · ↓ ${formatTokens(block.tokens)} tokens`}</Text>
   }
 })
+
+// The prefix sits in its own column so wrapped text keeps the list or quote indent.
+function Markdown({ text, width }: { text: string; width: number }) {
+  const lines = useMemo(() => markdownLines(text, width), [text, width])
+  return (
+    <Box flexDirection="column">
+      {lines.map((line, index) => (
+        <Box key={index}>
+          {line.prefix.length > 0 ? (
+            <Box flexShrink={0}>
+              <Text>{line.prefix.map(spanView)}</Text>
+            </Box>
+          ) : null}
+          <Text>{line.spans.length > 0 ? line.spans.map(spanView) : " "}</Text>
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+// Inline code takes a named colour, so it follows the user's terminal theme.
+function spanView(span: Span, index: number) {
+  return (
+    <Text
+      key={index}
+      bold={span.bold}
+      italic={span.italic}
+      strikethrough={span.strike}
+      underline={span.underline}
+      dimColor={span.dim}
+      color={span.code ? "cyan" : undefined}
+    >
+      {span.text}
+    </Text>
+  )
+}
 
 // Shows only the latest call, with a count of the others and any failures.
 function StepLine({ calls, cwd }: { calls: Call[]; cwd: string }) {

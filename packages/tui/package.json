@@ -6,6 +6,7 @@
     "@adcode/core": "workspace:*",
     "@adcode/protocol": "workspace:*",
     "ink": "^7.1.1",
+    "marked": "^18.1.1",
     "react": "^19.3.0"
   },
   "devDependencies": {
