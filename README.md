@@ -34,7 +34,23 @@ bun start --thinking                        # show the model's reasoning (or tog
 bun start -p "explain src/loop.ts"          # run one prompt headless and print the answer
 bun start -p "fix the test" --mode full_access --json   # every event as a line of JSON
 bun start -p "refactor x" --max-turns 30    # cap model round trips (-p defaults to 100; interactive has none)
+bun start --voice                           # talk to the agent and hear its replies (or toggle with /voice)
 ```
+
+### Voice
+
+Voice mode listens to the microphone, sends each spoken phrase as a message, and reads the prose of
+each reply aloud (code and tables stay on screen). It runs entirely on your machine:
+
+```sh
+brew install whisper-cpp                    # speech to text
+curl -L --create-dirs -o ~/.adcode/voice/ggml-base.en.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+```
+
+Recording uses `ffmpeg` or sox's `rec`, and replies use macOS's `say`. The microphone is muted while a
+reply plays, so headphones aren't required; Esc cuts a reply short. `ADCODE_WHISPER_MODEL` points at a
+different Whisper model (a non-`.en` one understands other languages).
 
 ## Layout
 
@@ -45,6 +61,7 @@ packages/
   protocol/   the wire contract — serializable types only (Message, EngineEvent)
   core/       the headless engine — loop, providers, tools, permission, store, session controller
   tui/        the Ink terminal UI
+  voice/      hands-free use — microphone to message, reply to speech, as a session controller client
   cli/        the entry point — wires the engine and picks a front end (TUI, line REPL, or -p)
 ```
 

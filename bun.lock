@@ -19,6 +19,7 @@
         "@adcode/core": "workspace:*",
         "@adcode/protocol": "workspace:*",
         "@adcode/tui": "workspace:*",
+        "@adcode/voice": "workspace:*",
       },
     },
     "packages/core": {
@@ -40,13 +41,23 @@
       "dependencies": {
         "@adcode/core": "workspace:*",
         "@adcode/protocol": "workspace:*",
+        "@adcode/voice": "workspace:*",
         "ink": "^7.1.1",
-        "marked": "18.1.1",
+        "marked": "^18.1.1",
         "react": "^19.3.0",
       },
       "devDependencies": {
         "@types/react": "^19.3.0",
         "ink-testing-library": "^4.0.0",
+      },
+    },
+    "packages/voice": {
+      "name": "@adcode/voice",
+      "version": "0.0.0",
+      "dependencies": {
+        "@adcode/core": "workspace:*",
+        "@adcode/protocol": "workspace:*",
+        "marked": "^18.1.1",
       },
     },
   },
@@ -58,6 +69,8 @@
     "@adcode/protocol": ["@adcode/protocol@workspace:packages/protocol"],
 
     "@adcode/tui": ["@adcode/tui@workspace:packages/tui"],
+
+    "@adcode/voice": ["@adcode/voice@workspace:packages/voice"],
 
     "@alcalzone/ansi-tokenize": ["@alcalzone/ansi-tokenize@0.3.0", "", { "dependencies": { "ansi-styles": "^6.2.1", "is-fullwidth-code-point": "^5.0.0" } }, "sha512-p+CMKJ93HFmLkjXKlXiVGlMQEuRb6H0MokBSwUsX+S6BRX8eV5naFZpQJFfJHjRZY0Hmnqy1/r6UWl3x+19zYA=="],
 

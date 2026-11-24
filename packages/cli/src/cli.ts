@@ -119,7 +119,9 @@ async function main() {
       ? (await controller.listSessions()).find((session) => session.cwd === cwd)
       : undefined
     const { runTui } = await import("@adcode/tui")
-    await runTui({ controller, resume: latest?.id, show_thinking })
+    const { createLocalVoice } = await import("@adcode/voice")
+    const voice = createLocalVoice(controller)
+    await runTui({ controller, resume: latest?.id, show_thinking, voice, start_voice: process.argv.includes("--voice") })
     store.close()
     return
   }

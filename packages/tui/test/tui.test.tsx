@@ -13,6 +13,7 @@ import {
   DEFAULT_MODELS_CONFIG,
   type ProviderEvent,
 } from "@adcode/core"
+import { createVoice, type Voice } from "@adcode/voice"
 import { App } from "../src/index"
 
 function setup(turns: ProviderEvent[][], show_thinking = false) {
@@ -216,5 +217,48 @@ test("without a reported count the stat line estimates from what streamed", asyn
   const { controller, app } = setup([[{ type: "text", text: "x".repeat(400) }, { type: "done", stop_reason: "end_turn" }]])
   await sendAndFinish(controller, app, "hi")
   expect(allOutput(app)).toMatch(/\d+s · ↓ 100 tokens/)
+  app.unmount()
+})
+
+// A voice whose microphone never hears anything; `ready` false makes its transcriber missing.
+function quietVoice(controller: ReturnType<typeof setup>["controller"], ready = true): Voice {
+  return createVoice({
+    controller,
+    microphone: {
+      preflight: async () => ({ ok: true }),
+      capture: (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined))),
+    },
+    transcriber: {
+      preflight: async () => (ready ? { ok: true } : { ok: false, message: "voice needs whisper.cpp" }),
+      transcribe: async () => ({ ok: true, text: "" }),
+    },
+    speaker: { preflight: async () => ({ ok: true }), speak: async () => {} },
+  })
+}
+
+test("/voice turns listening on and off, and the footer shows it", async () => {
+  const { controller } = setup([])
+  const app = render(<App controller={controller} voice={quietVoice(controller)} />)
+  await type(app, "/voice")
+  app.stdin.write("\r")
+  await settle()
+  expect(allOutput(app)).toContain("voice on")
+  expect(app.lastFrame()).toContain("● listening")
+  await type(app, "/voice")
+  app.stdin.write("\r")
+  await settle()
+  expect(allOutput(app)).toContain("voice off")
+  expect(app.lastFrame()).not.toContain("listening")
+  app.unmount()
+})
+
+test("/voice with a missing piece says what to install and stays off", async () => {
+  const { controller } = setup([])
+  const app = render(<App controller={controller} voice={quietVoice(controller, false)} />)
+  await type(app, "/voice")
+  app.stdin.write("\r")
+  await settle()
+  expect(allOutput(app)).toContain("✗ voice needs whisper.cpp")
+  expect(app.lastFrame()).not.toContain("listening")
   app.unmount()
 })

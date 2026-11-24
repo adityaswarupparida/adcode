@@ -1,0 +1,14 @@
+{
+  "name": "@adcode/voice",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@adcode/core": "workspace:*",
+    "@adcode/protocol": "workspace:*",
+    "marked": "^18.1.1"
+  }
+}

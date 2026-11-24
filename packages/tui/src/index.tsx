@@ -6,11 +6,19 @@ import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
 import type { SessionController } from "@adcode/core"
 import type { Message, SessionEvent, ToolDisplay } from "@adcode/protocol"
+import type { Voice, VoiceState } from "@adcode/voice"
 import { markdownLines, type Span } from "./markdown"
 
 // `resume` is a session to load once the TUI is listening, so its history shows.
 // `show_thinking` starts with the model's reasoning visible; /thinking toggles it.
-export type RunTuiParams = { controller: SessionController; resume?: string; show_thinking?: boolean }
+// `voice` is toggled by /voice, and `start_voice` turns it on at launch.
+export type RunTuiParams = {
+  controller: SessionController
+  resume?: string
+  show_thinking?: boolean
+  voice?: Voice
+  start_voice?: boolean
+}
 
 type Call = {
   id: string
@@ -48,7 +56,7 @@ export async function runTui(params: RunTuiParams): Promise<void> {
   await app.waitUntilExit()
 }
 
-export function App({ controller, resume, show_thinking = false }: RunTuiParams) {
+export function App({ controller, resume, show_thinking = false, voice, start_voice = false }: RunTuiParams) {
   const { exit } = useApp()
   const [blocks, setBlocks] = useState<Block[]>([])
   const [live, setLive] = useState<{ text: string; thinking: string }>({ text: "", thinking: "" })
@@ -63,6 +71,13 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
   const [, setRevision] = useState(0)
 
   const nextId = useRef(0)
+  // Only touches the state setter and a ref, so it is safe to call from subscriptions made once.
+  const push = (...items: NewBlock[]) =>
+    setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
+  // A failed start has already reported what is missing through the voice's error event.
+  const startVoice = async (target: Voice) => {
+    if (await target.start()) push({ kind: "notice", text: "voice on — speak and Ade answers aloud · esc stops a reply · /voice turns it off" })
+  }
   // Read by the event handler, which subscribes once and so can't see state updates.
   const [showThinking, setShowThinking] = useState(show_thinking)
   const showThinkingRef = useRef(show_thinking)
@@ -86,8 +101,6 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
   const turnTokens = () => reportedTokens.current + Math.round(streamingChars.current / 4)
 
   useEffect(() => {
-    const push = (...items: NewBlock[]) =>
-      setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
     // Streaming reasoning and text accumulate here and become blocks once something
     // else starts; reasoning is kept only while it is shown.
     let text = ""
@@ -203,6 +216,21 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
     if (resume) void controller.resume(resume)
   }, [controller, resume])
 
+  const [voiceState, setVoiceState] = useState<VoiceState>("off")
+  useEffect(() => {
+    if (!voice) return
+    const unsubscribe = voice.subscribe((event) => {
+      if (event.type === "state") return setVoiceState(event.state)
+      push({ kind: "error", text: event.message })
+    })
+    if (start_voice) void startVoice(voice)
+    // The microphone is a child process; left running, it would keep adcode alive after exit.
+    return () => {
+      unsubscribe()
+      voice.stop()
+    }
+  }, [voice, start_voice])
+
   const ask = pending[0]
   // The highlighted option in the permission box, back on "Yes" for each new ask.
   const [choice, setChoice] = useState(0)
@@ -219,7 +247,10 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
       if (answer) controller.resolvePermission(ask.id, answer)
       return
     }
-    if (key.ctrl && ch === "c") {
+    // A reply being read aloud is the first thing ctrl+c or esc stops.
+    if ((key.ctrl && ch === "c") || key.escape) {
+      if (voice?.hush()) return
+      if (key.escape) return
       if (busy) controller.interrupt()
       else exit()
       return
@@ -227,7 +258,7 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
     // <Static> can't reopen a printed line, so expanding prints the step in full below.
     if (key.ctrl && ch === "o") {
       const calls = liveStep.length > 0 ? liveStep : lastStep.current
-      if (calls.length > 0) setBlocks((prev) => [...prev, { id: nextId.current++, kind: "step_detail", calls }])
+      if (calls.length > 0) push({ kind: "step_detail", calls })
       return
     }
     if (key.return) {
@@ -236,12 +267,15 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
       if (!text) return
       if (text === "/exit") return exit()
       if (text === "/clear") return controller.clear()
+      if (text === "/voice") {
+        if (!voice) return push({ kind: "notice", text: "voice isn't available here" })
+        if (voice.state() === "off") return void startVoice(voice)
+        voice.stop()
+        return push({ kind: "notice", text: "voice off" })
+      }
       if (text === "/thinking") {
         setShowThinking(!showThinking)
-        return setBlocks((prev) => [
-          ...prev,
-          { id: nextId.current++, kind: "notice", text: showThinking ? "reasoning hidden" : "reasoning shown" },
-        ])
+        return push({ kind: "notice", text: showThinking ? "reasoning hidden" : "reasoning shown" })
       }
       // Sent mid-turn, a message queues and runs once the turn ends.
       controller.send(text)
@@ -278,6 +312,7 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
       {/* Activity on the left, session state on the right, so the state never moves as activity comes and goes. */}
       <Box width={cols} justifyContent="space-between">
         <Text>
+          <VoiceIndicator state={voiceState} />
           {busy ? <Text color={ACCENT}>{`${frames[tick % frames.length]} ${live.thinking ? "thinking" : "working"}… `}</Text> : null}
           {busy ? <Text dimColor>{`(${formatDuration(elapsed)} · ↓ ${formatTokens(turnTokens())} tokens · ctrl+c to stop)${queued}`}</Text> : null}
         </Text>
@@ -305,6 +340,22 @@ export function App({ controller, resume, show_thinking = false }: RunTuiParams)
 }
 
 const ANSWERS = ["allow", "always", "deny"] as const
+
+// Leads the footer while voice is on, so it's clear whether the microphone is live.
+function VoiceIndicator({ state }: { state: VoiceState }) {
+  switch (state) {
+    case "off":
+      return null
+    case "listening":
+      return <Text dimColor>{"● listening  "}</Text>
+    case "hearing":
+      return <Text color={ACCENT}>{"● hearing you  "}</Text>
+    case "transcribing":
+      return <Text color={ACCENT}>{"◌ transcribing…  "}</Text>
+    case "speaking":
+      return <Text color={ACCENT}>{"♪ speaking · esc to stop  "}</Text>
+  }
+}
 
 const PREVIEW_DIFF_LINES = 8
 

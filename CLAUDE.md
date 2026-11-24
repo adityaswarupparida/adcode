@@ -11,6 +11,8 @@ Bun workspaces under `packages/`, dependencies flow one way:
 - `@adcode/core` — the engine: agent loop, providers, tools, session store, permission engine, context
   management, and the session controller that front ends drive. Depends on protocol.
 - `@adcode/tui` — the Ink terminal UI, a client of the session controller.
+- `@adcode/voice` — voice mode, another session controller client: microphone to message, reply to
+  speech, with the microphone, speech-to-text and text-to-speech behind ports.
 - `@adcode/cli` — the entry point: wires the controller and picks the TUI, a line REPL, or a headless
   `-p` run.
 

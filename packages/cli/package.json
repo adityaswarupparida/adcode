@@ -9,6 +9,7 @@
   "dependencies": {
     "@adcode/core": "workspace:*",
     "@adcode/protocol": "workspace:*",
-    "@adcode/tui": "workspace:*"
+    "@adcode/tui": "workspace:*",
+    "@adcode/voice": "workspace:*"
   }
 }
