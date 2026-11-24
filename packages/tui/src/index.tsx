@@ -346,6 +346,8 @@ function VoiceIndicator({ state }: { state: VoiceState }) {
   switch (state) {
     case "off":
       return null
+    case "starting":
+      return <Text dimColor>{"◌ starting voice…  "}</Text>
     case "listening":
       return <Text dimColor>{"● listening  "}</Text>
     case "hearing":

@@ -30,8 +30,9 @@ export type Speaker = {
   speak(text: string, signal: AbortSignal): Promise<void>
 }
 
-// "hearing" means speech is under way; "transcribing" that a phrase is being turned into text.
-export type VoiceState = "off" | "listening" | "hearing" | "transcribing" | "speaking"
+// "starting" covers the checks and model loading; "hearing" means speech is under way;
+// "transcribing" that a phrase is being turned into text.
+export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing" | "speaking"
 
 export type VoiceEvent = { type: "state"; state: VoiceState } | { type: "error"; message: string }
 
@@ -48,7 +49,8 @@ export type VoiceParams = {
  * the speaker's own voice never becomes a message.
  */
 export type Voice = {
-  // False, with an error event naming what is missing, if a piece isn't installed.
+  // False, with an error event naming what is missing, if a piece isn't installed. A
+  // stop while starting also makes it false, with no error.
   start(): Promise<boolean>
   stop(): void
   // Cuts off the reply being read aloud; listening carries on. False if nothing was playing.
@@ -63,7 +65,7 @@ const FAILURE_CUE = "Something went wrong. The error is on screen."
 export function createVoice(params: VoiceParams): Voice {
   const listeners = new Set<(event: VoiceEvent) => void>()
   const detector = createUtteranceDetector(params.detector)
-  const flags = { on: false, hearing: false, transcribing: 0 }
+  const flags = { on: false, starting: false, hearing: false, transcribing: 0 }
   let state: VoiceState = "off"
   let capture: AbortController | undefined
   let playback: AbortController | undefined
@@ -76,7 +78,9 @@ export function createVoice(params: VoiceParams): Voice {
   const emit = (event: VoiceEvent) => listeners.forEach((listener) => listener(event))
   const refresh = () => {
     const next: VoiceState = !flags.on
-      ? "off"
+      ? flags.starting
+        ? "starting"
+        : "off"
       : playback
         ? "speaking"
         : flags.transcribing > 0
@@ -173,7 +177,8 @@ export function createVoice(params: VoiceParams): Voice {
   }
 
   const stop = () => {
-    if (!flags.on) return
+    flags.starting = false
+    if (!flags.on) return refresh()
     flags.on = false
     flags.hearing = false
     capture?.abort()
@@ -188,10 +193,15 @@ export function createVoice(params: VoiceParams): Voice {
 
   return {
     async start() {
-      if (flags.on) return true
+      if (flags.on || flags.starting) return flags.on
+      flags.starting = true
+      refresh()
       const checks = await Promise.all([params.microphone.preflight(), params.transcriber.preflight(), params.speaker.preflight()])
+      if (!flags.starting) return false
+      flags.starting = false
       const problems = checks.flatMap((check) => (check.ok ? [] : [check.message]))
       if (problems.length > 0) {
+        refresh()
         emit({ type: "error", message: problems.join("\n") })
         return false
       }

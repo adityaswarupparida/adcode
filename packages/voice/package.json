@@ -9,6 +9,8 @@
   "dependencies": {
     "@adcode/core": "workspace:*",
     "@adcode/protocol": "workspace:*",
+    "@huggingface/transformers": "^3.5.1",
+    "kokoro-js": "^1.2.1",
     "marked": "^18.1.1"
   }
 }

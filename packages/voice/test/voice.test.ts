@@ -12,6 +12,7 @@ import {
 } from "@adcode/core"
 import type { SessionEvent } from "@adcode/protocol"
 import { FRAME_MS, FRAME_SAMPLES } from "../src/audio"
+import { firstAvailableSpeaker } from "../src/adapters/fallback"
 import { createVoice, type Microphone, type Speaker, type Transcriber, type VoiceEvent } from "../src/voice"
 
 const frameBytes = (sample: number) =>
@@ -92,7 +93,7 @@ test("a spoken phrase becomes a message and the reply's prose is read aloud", as
   expect(spoken).toEqual(["I fixed the retry in loop.ts."])
   expect(voice.state()).toBe("speaking")
   const states = events.flatMap((event) => (event.type === "state" ? [event.state] : []))
-  expect(states).toEqual(["listening", "hearing", "transcribing", "listening", "speaking"])
+  expect(states).toEqual(["starting", "listening", "hearing", "transcribing", "listening", "speaking"])
   voice.stop()
 })
 
@@ -174,4 +175,44 @@ test("stop closes the microphone and stops reacting to the session", async () =>
   controller.send("anything")
   await controller.idle()
   expect(spoken).toEqual([])
+})
+
+test("stopping while the checks run cancels the start", async () => {
+  const { controller, mic } = setup(reply, [])
+  const ready = { resolve: () => {} }
+  const voice = createVoice({
+    controller,
+    microphone: { preflight: async () => ({ ok: true }), capture: async () => undefined },
+    transcriber: { preflight: async () => ({ ok: true }), transcribe: async () => ({ ok: true, text: "" }) },
+    speaker: {
+      preflight: () => new Promise((resolve) => (ready.resolve = () => resolve({ ok: true }))),
+      speak: async () => {},
+    },
+  })
+  const starting = voice.start()
+  expect(voice.state()).toBe("starting")
+  voice.stop()
+  expect(voice.state()).toBe("off")
+  ready.resolve()
+  expect(await starting).toBe(false)
+  expect(voice.state()).toBe("off")
+  expect(mic.stopped).toBe(false)
+})
+
+test("the first speaker that passes its check does the speaking", async () => {
+  const spoken: string[] = []
+  const speaker = (name: string, ok: boolean): Speaker => ({
+    preflight: async () => (ok ? { ok: true } : { ok: false, message: `${name} is missing` }),
+    speak: async (text) => {
+      spoken.push(`${name}: ${text}`)
+    },
+  })
+  const preferred = firstAvailableSpeaker([speaker("kokoro", false), speaker("say", true)])
+  expect(await preferred.preflight()).toEqual({ ok: true })
+  await preferred.speak("hello", new AbortController().signal)
+  expect(spoken).toEqual(["say: hello"])
+  expect(await firstAvailableSpeaker([speaker("kokoro", false), speaker("say", false)]).preflight()).toEqual({
+    ok: false,
+    message: "kokoro is missing\nsay is missing",
+  })
 })

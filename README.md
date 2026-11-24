@@ -48,9 +48,12 @@ curl -L --create-dirs -o ~/.adcode/voice/ggml-base.en.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
 ```
 
-Recording uses `ffmpeg` or sox's `rec`, and replies use macOS's `say`. The microphone is muted while a
-reply plays, so headphones aren't required; Esc cuts a reply short. `ADCODE_WHISPER_MODEL` points at a
-different Whisper model (a non-`.en` one understands other languages).
+Recording uses `ffmpeg` or sox's `rec`. Replies are spoken by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M)
+(Apache 2.0), which runs on the CPU and downloads its model (about 330 MB) into `~/.adcode/voice/kokoro`
+the first time voice starts; if it can't load, macOS's `say` speaks instead. The microphone is muted
+while a reply plays, so headphones aren't required; Esc cuts a reply short. `ADCODE_KOKORO_VOICE`
+picks another voice (e.g. `am_michael`, `bf_emma`), and `ADCODE_WHISPER_MODEL` points at a different
+Whisper model (a non-`.en` one understands other languages).
 
 ## Layout
 
