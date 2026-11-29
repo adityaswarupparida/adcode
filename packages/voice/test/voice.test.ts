@@ -1,5 +1,5 @@
-// Voice as a controller client: a spoken phrase becomes a message, the reply is
-// read aloud, and the microphone is deaf while it plays.
+// Voice as a controller client: a spoken phrase becomes a message, replies are read
+// aloud in order as they stream, and the microphone is deaf while they play.
 
 import { test, expect } from "bun:test"
 import {
@@ -20,7 +20,12 @@ const frameBytes = (sample: number) =>
 const phrase = (ms: number) => Array.from({ length: Math.ceil(ms / FRAME_MS) }, () => frameBytes(6000))
 const pause = (ms: number) => Array.from({ length: Math.ceil(ms / FRAME_MS) }, () => frameBytes(0))
 
-function setup(turns: ProviderEvent[][], transcripts: string[]) {
+// Silent speech for speakers a test never uses.
+const mute = { synthesize: async () => new Uint8Array(), play: async () => {} }
+
+// With `instant`, playback ends at once; otherwise it lasts until the test calls
+// `playback.finish()` or the voice cuts it off.
+function setup(turns: ProviderEvent[][], transcripts: string[], instant = false) {
   const controller = createSessionController({
     deps: { store: createMemoryStore(), tools: [], cwd: process.cwd(), files: createFileState() },
     models: DEFAULT_MODELS_CONFIG,
@@ -47,16 +52,23 @@ function setup(turns: ProviderEvent[][], transcripts: string[]) {
       return { ok: true, text: transcripts.shift() ?? "" }
     },
   }
-  // Playback lasts until the test ends it or the voice cuts it off.
+  // The fake "audio" is the sentence's own text, so playback can say what it played.
   const spoken: string[] = []
+  const cut: string[] = []
   const playback = { finish: () => {} }
   const speaker: Speaker = {
     preflight: async () => ({ ok: true }),
-    speak: (text, signal) =>
+    synthesize: async (text) => new TextEncoder().encode(text),
+    play: (wav, signal) =>
       new Promise((resolve) => {
+        const text = new TextDecoder().decode(wav)
         spoken.push(text)
+        if (instant) return resolve()
         playback.finish = () => resolve()
-        signal.addEventListener("abort", () => resolve())
+        signal.addEventListener("abort", () => {
+          cut.push(text)
+          resolve()
+        })
       }),
   }
   const voice = createVoice({ controller, microphone, transcriber, speaker })
@@ -65,7 +77,7 @@ function setup(turns: ProviderEvent[][], transcripts: string[]) {
   const session: SessionEvent[] = []
   controller.subscribe((event) => session.push(event))
   const say = (chunks: Uint8Array[]) => chunks.forEach((chunk) => mic.send(chunk))
-  return { controller, voice, mic, say, heard, spoken, playback, events, session }
+  return { controller, voice, mic, say, heard, spoken, cut, playback, events, session }
 }
 
 async function until(condition: () => boolean) {
@@ -124,19 +136,89 @@ test("hush cuts the reply off and keeps listening", async () => {
   voice.stop()
 })
 
-test("only the answer after the last tool call is read, not the narration before it", async () => {
+test("a step's narration is spoken as it comes, then the answer", async () => {
   const { controller, voice, spoken } = setup(
     [
       [{ type: "text", text: "Let me check the loop." }, { type: "tool_call", id: "1", name: "missing", input: {} }, { type: "done", stop_reason: "tool_use" }],
       [{ type: "text", text: "The loop is fine." }, { type: "done", stop_reason: "end_turn" }],
     ],
     [],
+    true,
   )
   await voice.start()
   controller.send("check the loop")
   await controller.idle()
-  await until(() => spoken.length > 0)
-  expect(spoken).toEqual(["The loop is fine."])
+  await until(() => spoken.length === 2)
+  expect(spoken).toEqual(["Let me check the loop.", "The loop is fine."])
+  voice.stop()
+})
+
+const twoAnswers: ProviderEvent[][] = [
+  [{ type: "text", text: "First answer." }, { type: "done", stop_reason: "end_turn" }],
+  [{ type: "text", text: "Second answer." }, { type: "done", stop_reason: "end_turn" }],
+]
+
+test("a question queued mid-turn doesn't cut off the reply before it; both are spoken in order", async () => {
+  const { controller, voice, spoken, cut, playback } = setup(twoAnswers, [])
+  await voice.start()
+  controller.send("first question")
+  controller.send("second question")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  expect(spoken).toEqual(["First answer."])
+  playback.finish()
+  await until(() => spoken.length === 2)
+  expect(spoken).toEqual(["First answer.", "Second answer."])
+  expect(cut).toEqual([])
+  voice.stop()
+})
+
+test("a reply waits while the user is mid-phrase instead of talking over them", async () => {
+  const { controller, voice, say, spoken } = setup(reply, [""], true)
+  await voice.start()
+  say(phrase(600))
+  expect(voice.state()).toBe("hearing")
+  controller.send("typed while talking")
+  await controller.idle()
+  expect(spoken).toEqual([])
+  say(pause(1000))
+  await until(() => spoken.length === 1)
+  expect(spoken).toEqual(["I fixed the retry in loop.ts."])
+  voice.stop()
+})
+
+test("after a hush the rest of that turn stays quiet, and the next turn speaks", async () => {
+  const { controller, voice, spoken, cut } = setup(
+    [
+      [{ type: "text", text: "One. Two. Three." }, { type: "done", stop_reason: "end_turn" }],
+      [{ type: "text", text: "Next." }, { type: "done", stop_reason: "end_turn" }],
+    ],
+    [],
+  )
+  await voice.start()
+  controller.send("count")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  expect(voice.hush()).toBe(true)
+  expect(cut).toEqual(["One."])
+  controller.send("again")
+  await controller.idle()
+  await until(() => spoken.length === 2)
+  expect(spoken).toEqual(["One.", "Next."])
+  voice.stop()
+})
+
+test("a reply with nothing to say aloud still says the turn finished", async () => {
+  const { controller, voice, spoken } = setup(
+    [[{ type: "text", text: "```ts\nconst x = 1\n```" }, { type: "done", stop_reason: "end_turn" }]],
+    [],
+    true,
+  )
+  await voice.start()
+  controller.send("show me")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  expect(spoken).toEqual(["Done. The details are on screen."])
   voice.stop()
 })
 
@@ -157,7 +239,7 @@ test("a missing piece is reported on start and voice stays off", async () => {
     controller,
     microphone: { preflight: async () => ({ ok: true }), capture: async () => undefined },
     transcriber: { preflight: missing, transcribe: async () => ({ ok: true, text: "" }) },
-    speaker: { preflight: async () => ({ ok: true }), speak: async () => {} },
+    speaker: { preflight: async () => ({ ok: true }), ...mute },
   })
   const errors: string[] = []
   voice.subscribe((event) => event.type === "error" && errors.push(event.message))
@@ -186,7 +268,7 @@ test("stopping while the checks run cancels the start", async () => {
     transcriber: { preflight: async () => ({ ok: true }), transcribe: async () => ({ ok: true, text: "" }) },
     speaker: {
       preflight: () => new Promise((resolve) => (ready.resolve = () => resolve({ ok: true }))),
-      speak: async () => {},
+      ...mute,
     },
   })
   const starting = voice.start()
@@ -203,13 +285,14 @@ test("the first speaker that passes its check does the speaking", async () => {
   const spoken: string[] = []
   const speaker = (name: string, ok: boolean): Speaker => ({
     preflight: async () => (ok ? { ok: true } : { ok: false, message: `${name} is missing` }),
-    speak: async (text) => {
-      spoken.push(`${name}: ${text}`)
+    synthesize: async (text) => new TextEncoder().encode(`${name}: ${text}`),
+    play: async (wav) => {
+      spoken.push(new TextDecoder().decode(wav))
     },
   })
   const preferred = firstAvailableSpeaker([speaker("kokoro", false), speaker("say", true)])
   expect(await preferred.preflight()).toEqual({ ok: true })
-  await preferred.speak("hello", new AbortController().signal)
+  await preferred.play(await preferred.synthesize("hello"), new AbortController().signal)
   expect(spoken).toEqual(["say: hello"])
   expect(await firstAvailableSpeaker([speaker("kokoro", false), speaker("say", false)]).preflight()).toEqual({
     ok: false,

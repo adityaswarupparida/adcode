@@ -8,6 +8,7 @@ import { createVoice } from "./voice"
 
 export * from "./audio"
 export * from "./speakable"
+export * from "./narrator"
 export * from "./voice"
 export * from "./adapters/microphone"
 export * from "./adapters/whisper"

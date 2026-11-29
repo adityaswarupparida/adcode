@@ -232,7 +232,7 @@ function quietVoice(controller: ReturnType<typeof setup>["controller"], ready = 
       preflight: async () => (ready ? { ok: true } : { ok: false, message: "voice needs whisper.cpp" }),
       transcribe: async () => ({ ok: true, text: "" }),
     },
-    speaker: { preflight: async () => ({ ok: true }), speak: async () => {} },
+    speaker: { preflight: async () => ({ ok: true }), synthesize: async () => new Uint8Array(), play: async () => {} },
   })
 }
 

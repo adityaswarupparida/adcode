@@ -1,21 +1,18 @@
-// A reply as something worth hearing. Code, tables and diffs are useless read
-// aloud, so only the prose is kept, and long replies are cut short.
+// Markdown as something worth hearing. Code, tables and diffs are useless read
+// aloud, so only the prose is kept.
 
 import { marked, type MarkedToken, type Token } from "marked"
 
-const MAX_SPOKEN_CHARS = 600
-
-// Empty when there is nothing to say. A reply that is all code still gets a short
-// line, so the listener knows the turn finished.
-export function speakableText(markdown: string): string {
-  const text = prose(known(marked.lexer(markdown)))
+// Empty when there is nothing to say, e.g. the markdown is all code.
+export function spokenProse(markdown: string): string {
+  return prose(known(marked.lexer(markdown)))
     .join(" ")
     .replace(/\p{Extended_Pictographic}/gu, "")
+    // Emphasis cut in half by a sentence split leaves stray asterisks, never meant aloud.
+    .replace(/\*+/g, "")
     .replace(/\s+/g, " ")
     .replace(/ ([.,!?;:])/g, "$1")
     .trim()
-  if (!text) return markdown.trim() ? "Done. The details are on screen." : ""
-  return shorten(text)
 }
 
 // The lexer only emits these types unless extensions are registered, and none are.
@@ -76,13 +73,4 @@ function sentence(text: string): string {
   const trimmed = text.trim()
   if (!trimmed) return ""
   return /[.!?:;]$/.test(trimmed) ? trimmed : `${trimmed}.`
-}
-
-// Cut at the last sentence that fits, or the last word if no sentence does.
-function shorten(text: string): string {
-  if (text.length <= MAX_SPOKEN_CHARS) return text
-  const head = text.slice(0, MAX_SPOKEN_CHARS)
-  const end = Math.max(head.lastIndexOf(". "), head.lastIndexOf("! "), head.lastIndexOf("? "))
-  const kept = end > MAX_SPOKEN_CHARS / 3 ? head.slice(0, end + 1) : `${head.slice(0, head.lastIndexOf(" "))}…`
-  return `${kept} The rest is on screen.`
 }
