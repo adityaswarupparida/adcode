@@ -5,6 +5,7 @@ import type { PreflightResult, SessionController } from "@adcode/core"
 import type { SessionEvent } from "@adcode/protocol"
 import { createUtteranceDetector, FRAME_BYTES, type DetectorOptions } from "./audio"
 import { createNarrator, SAY_CLOSE, SAY_OPEN } from "./narrator"
+import { spokenAnswer, spokenQuestion } from "./permission"
 
 /**
  * The microphone as raw audio: 16 kHz mono signed 16-bit little-endian PCM, in
@@ -72,7 +73,8 @@ export type VoiceParams = {
 /**
  * Hands-free use of a session. The microphone is ignored while a reply plays, so
  * the speaker's own voice never becomes a message, and a reply waits while the user
- * is mid-phrase, so it never talks over them.
+ * is mid-phrase, so it never talks over them. A permission ask is asked aloud, and a
+ * spoken "yes", "always" or "no" answers it.
  */
 export type Voice = {
   // False, with an error event naming what is missing, if a piece isn't installed. A
@@ -99,7 +101,6 @@ const MIN_CLIP_CHARS = 40
 const CLIP_GROWTH = 1.5
 // How long the last words stay on screen once the speech ends.
 const CAPTION_LINGER_MS = 1500
-const PERMISSION_CUE = "I need your permission to continue."
 const FAILURE_CUE = "Something went wrong. The error is on screen."
 const DONE_CUE = "Done. The details are on screen."
 
@@ -107,10 +108,12 @@ const DONE_CUE = "Done. The details are on screen."
 // follows it; `spoken` once any of it was sent to be said.
 type Segment = { step: boolean; spoken: boolean }
 
-// One thing to say. Its text can grow to `max_chars` until its synthesis starts.
+// One thing to say. Its text can grow to `max_chars` until its synthesis starts; `ask`
+// is the permission ask it puts, which makes it moot once that ask is answered.
 type Clip = {
   text: string
   segment?: Segment
+  ask?: string
   max_chars: number
   started: boolean
   dropped: boolean
@@ -128,6 +131,8 @@ export function createVoice(params: VoiceParams): Voice {
   let leftover = new Uint8Array(0)
   let transcriptions = Promise.resolve()
   let segment: Segment = { step: false, spoken: false }
+  // Permission asks waiting for an answer, oldest first.
+  const asks: string[] = []
   const speech = {
     // Clips in speaking order, the one playing excluded.
     queue: [] as Clip[],
@@ -218,7 +223,8 @@ export function createVoice(params: VoiceParams): Voice {
   }
 
   // `always` speaks even after a hush, for cues the user must hear.
-  const say = (text: string, from?: Segment, always = false) => {
+  const say = (text: string, options: { from?: Segment; ask?: string; always?: boolean } = {}) => {
+    const { from, ask, always = false } = options
     if (!flags.on || (speech.quiet && !always)) return
     // A step's note not yet started is stale once there's something newer to say, so
     // speech keeps up with the work instead of trailing it.
@@ -235,7 +241,7 @@ export function createVoice(params: VoiceParams): Voice {
     }
     const generation = speech.generation
     const max_chars = Math.max(MIN_CLIP_CHARS, CLIP_GROWTH * (speech.newest?.text.length ?? 0))
-    const clip: Clip = { text, segment: from, max_chars, started: false, dropped: false, audio: Promise.resolve(undefined) }
+    const clip: Clip = { text, segment: from, ask, max_chars, started: false, dropped: false, audio: Promise.resolve(undefined) }
     speech.newest = clip
     clip.audio = speech.synthesis.then(() => {
       clip.started = true
@@ -294,7 +300,7 @@ export function createVoice(params: VoiceParams): Voice {
 
   const narrator = createNarrator((text) => {
     segment.spoken = true
-    say(text, segment)
+    say(text, { from: segment })
   })
 
   const transcribe = (audio: Int16Array, signal: AbortSignal) => {
@@ -311,6 +317,10 @@ export function createVoice(params: VoiceParams): Voice {
       if (!result.ok) return emit({ type: "error", message: `could not transcribe: ${result.message}` })
       if (!result.text) return
       acknowledge()
+      // While an ask is open, a short yes or no answers it; anything else is a message.
+      const ask = asks[0]
+      const answer = ask ? spokenAnswer(result.text) : undefined
+      if (ask && answer) return params.controller.resolvePermission(ask, answer)
       params.controller.send(result.text)
     })
   }
@@ -354,13 +364,24 @@ export function createVoice(params: VoiceParams): Voice {
         segment = { step: false, spoken: false }
         return
       case "permission_request":
-        say(PERMISSION_CUE, undefined, true)
+        asks.push(event.id)
+        say(spokenQuestion(event.tool, event.input), { ask: event.id, always: true })
         return
+      // Answered on the keyboard or by voice, an ask not yet put aloud no longer needs to be.
+      case "permission_resolved": {
+        const index = asks.indexOf(event.id)
+        if (index >= 0) asks.splice(index, 1)
+        speech.queue = speech.queue.filter((clip) => {
+          if (clip.ask === event.id) clip.dropped = true
+          return !clip.dropped
+        })
+        return
+      }
       case "turn_end":
         // An interrupted turn stops talking and drops what it hadn't said yet.
         if (event.reason === "aborted") hush()
         narrator.flush()
-        if (event.reason === "error") say(FAILURE_CUE, undefined, true)
+        if (event.reason === "error") say(FAILURE_CUE, { always: true })
         if (event.reason === "completed" && !segment.spoken) say(DONE_CUE)
         return
     }
@@ -375,6 +396,8 @@ export function createVoice(params: VoiceParams): Voice {
     capture = undefined
     unsubscribe?.()
     unsubscribe = undefined
+    // Asks resolved while voice was off never reach it, so none can be trusted as open.
+    asks.length = 0
     removeInstructions?.()
     removeInstructions = undefined
     detector.reset()

@@ -325,7 +325,7 @@ export function App({ controller, resume, show_thinking = false, voice, start_vo
         </Text>
       </Box>
       {ask ? (
-        <PermissionBox ask={ask} choice={choice} cols={cols} />
+        <PermissionBox ask={ask} choice={choice} cols={cols} voiceOn={voiceState !== "off" && voiceState !== "starting"} />
       ) : (
         <>
           <Text dimColor>{rule}</Text>
@@ -378,7 +378,7 @@ const PREVIEW_DIFF_LINES = 8
 
 // Shown in place of the input while a tool waits for permission: what the call will
 // do, then the three answers with the highlighted one marked.
-function PermissionBox({ ask, choice, cols }: { ask: PendingAsk; choice: number; cols: number }) {
+function PermissionBox({ ask, choice, cols, voiceOn }: { ask: PendingAsk; choice: number; cols: number; voiceOn: boolean }) {
   const command = typeof ask.input.command === "string" ? ask.input.command : undefined
   const path = typeof ask.input.path === "string" ? ask.input.path : undefined
   const title = command !== undefined ? "Bash command" : ask.tool === "edit" ? "Edit file" : ask.tool === "write" ? "Write file" : `Use ${ask.tool}`
@@ -403,6 +403,7 @@ function PermissionBox({ ask, choice, cols }: { ask: PendingAsk; choice: number;
           <Text key={label}>{`  ${index + 1}. ${label}`}</Text>
         ),
       )}
+      {voiceOn ? <Text dimColor>{"or say yes, always or no"}</Text> : null}
     </Box>
   )
 }

@@ -42,7 +42,9 @@ bun start --voice                           # talk to the agent and hear its rep
 Voice mode listens to the microphone and sends each spoken phrase as a message, with a quick "Okay"
 the moment it's understood. Ade talks to you the way a colleague would: it writes what it says aloud
 apart from what it shows, so you hear a spoken answer and short notes as it works, while code, lists
-and details stay on screen. A caption under the input shows the words as they're spoken. A question asked while Ade works waits its turn rather than cutting off the reply before it,
+and details stay on screen. A caption under the input shows the words as they're spoken. When a
+tool needs permission, Ade asks what it's for ("Can I run bun test?"), and you can answer by saying
+yes, always or no. A question asked while Ade works waits its turn rather than cutting off the reply before it,
 and Ade never starts talking while you're mid-phrase. It runs entirely on your machine:
 
 ```sh

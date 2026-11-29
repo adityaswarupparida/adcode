@@ -5,6 +5,7 @@ import { test, expect } from "bun:test"
 import {
   createSessionController,
   createFakeProvider,
+  bash,
   createFileState,
   createMemoryStore,
   DEFAULT_MODELS_CONFIG,
@@ -51,7 +52,7 @@ function setup(turns: ProviderEvent[][], transcripts: string[], instant = false)
     },
   }
   const controller = createSessionController({
-    deps: { store: createMemoryStore(), tools: [], cwd: process.cwd(), files: createFileState() },
+    deps: { store: createMemoryStore(), tools: [bash], cwd: process.cwd(), files: createFileState() },
     models: DEFAULT_MODELS_CONFIG,
     model: "fake",
     provider,
@@ -355,6 +356,55 @@ test("the caption shows the words being spoken, building up to the whole clip", 
   playback.finish()
   await until(() => voice.state() === "listening")
   expect(captions().at(-1)).toBe("I fixed the retry in loop.ts.")
+  voice.stop()
+})
+
+const runTests: ProviderEvent[][] = [
+  [{ type: "tool_call", id: "1", name: "bash", input: { command: "echo voice-check --quiet" } }, { type: "done", stop_reason: "tool_use" }],
+  [{ type: "text", text: "<say>The tests pass.</say>" }, { type: "done", stop_reason: "end_turn" }],
+]
+
+test("a permission ask says what it's for, and a spoken yes answers it", async () => {
+  const { controller, voice, say, spoken, session } = setup(runTests, ["yeah, go ahead"], true)
+  await voice.start()
+  controller.send("run the tests")
+  await until(() => spoken.includes("Can I run echo voice-check?"))
+  say([...phrase(600), ...pause(1000)])
+  await controller.idle()
+  await until(() => spoken.includes("The tests pass."))
+  expect(session).toContainEqual(expect.objectContaining({ type: "permission_resolved", verdict: "allow" }))
+  voice.stop()
+})
+
+test("while an ask is open, a phrase that isn't an answer is sent as a message", async () => {
+  const { controller, voice, say, spoken, session } = setup(runTests, ["what does it run?"], true)
+  await voice.start()
+  controller.send("run the tests")
+  await until(() => spoken.includes("Can I run echo voice-check?"))
+  say([...phrase(600), ...pause(1000)])
+  await until(() => controller.state().queue.length === 1)
+  expect(controller.state().queue).toEqual(["what does it run?"])
+  expect(session.some((event) => event.type === "permission_resolved")).toBe(false)
+  controller.interrupt()
+  voice.stop()
+})
+
+test("an ask answered on the keyboard before it's said aloud isn't said", async () => {
+  const { controller, voice, spoken, playback, session } = setup(
+    [[{ type: "text", text: "<say>Let me check.</say>" }, ...runTests[0]!], ...runTests.slice(1)],
+    [],
+  )
+  await voice.start()
+  controller.send("run the tests")
+  await until(() => spoken.length === 1)
+  const ask = session.find((event) => event.type === "permission_request")
+  if (ask?.type !== "permission_request") throw new Error("no permission ask")
+  controller.resolvePermission(ask.id, "allow")
+  playback.finish()
+  await controller.idle()
+  await until(() => spoken.length === 2)
+  playback.finish()
+  expect(spoken).toEqual(["Let me check.", "The tests pass."])
   voice.stop()
 })
 
