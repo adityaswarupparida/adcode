@@ -8,8 +8,9 @@ import type { KokoroTTS } from "kokoro-js"
 
 export type KokoroJob = { kind: "load" } | { kind: "synthesize"; text: string }
 export type KokoroMessage = { id: number; voice: string; job: KokoroJob }
-// `wav` is set for a synthesis, `error` for a failure, and neither for a finished load.
-export type KokoroReply = { id: number; wav?: Uint8Array; error?: string }
+// `samples` (Kokoro's own 24 kHz) is set for a synthesis, `error` for a failure, and
+// neither for a finished load.
+export type KokoroReply = { id: number; samples?: Int16Array; error?: string }
 
 const MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX"
 const CACHE_DIR = join(homedir(), ".adcode", "voice", "kokoro")
@@ -45,7 +46,33 @@ async function run(message: KokoroMessage): Promise<KokoroReply> {
     return { id: message.id }
   }
   const audio = await tts.generate(message.job.text, { voice })
-  return { id: message.id, wav: new Uint8Array(audio.toWav()) }
+  return { id: message.id, samples: toInt16(trimSilence(audio.audio, audio.sampling_rate)) }
+}
+
+// Kokoro pads each clip with about 0.4 s of silence before and 0.55 s after, which
+// between sentences adds up to a second of dead air. This keeps a short breath instead.
+const KEEP_BEFORE_SECONDS = 0.05
+const KEEP_AFTER_SECONDS = 0.15
+// RMS loudness over 10 ms below which a stretch counts as silence.
+const SILENCE_LEVEL = 0.01
+
+function trimSilence(samples: Float32Array, rate: number): Float32Array {
+  const window = Math.round(rate / 100)
+  const loud: number[] = []
+  for (let start = 0; start + window <= samples.length; start += window) {
+    let sum = 0
+    for (let index = start; index < start + window; index++) sum += (samples[index] ?? 0) ** 2
+    if (Math.sqrt(sum / window) > SILENCE_LEVEL) loud.push(start)
+  }
+  const first = loud.at(0)
+  const last = loud.at(-1)
+  if (first === undefined || last === undefined) return samples
+  const begin = Math.max(0, first - Math.round(KEEP_BEFORE_SECONDS * rate))
+  return samples.subarray(begin, Math.min(samples.length, last + window + Math.round(KEEP_AFTER_SECONDS * rate)))
+}
+
+function toInt16(samples: Float32Array): Int16Array {
+  return Int16Array.from(samples, (sample) => Math.round(Math.max(-1, Math.min(1, sample)) * 32767))
 }
 
 async function loadModel(): Promise<KokoroTTS> {

@@ -6,9 +6,8 @@ import type { Subprocess } from "bun"
 import type { PreflightResult } from "@adcode/core"
 import type { Speaker } from "../voice"
 import type { KokoroJob, KokoroMessage, KokoroReply } from "./kokoro-process"
-import { playCommand, playWav } from "./player"
 
-export const DEFAULT_KOKORO_VOICE = "af_heart"
+export const DEFAULT_KOKORO_VOICE = "af_bella"
 
 const PROCESS_SCRIPT = fileURLToPath(new URL("./kokoro-process.ts", import.meta.url))
 
@@ -49,17 +48,14 @@ export function createKokoroSpeaker(voice: string = DEFAULT_KOKORO_VOICE): Speak
 
   return {
     async preflight(): Promise<PreflightResult> {
-      if (!playCommand()) return { ok: false, message: "voice replies need an audio player such as afplay, paplay or ffplay" }
       const reply = await ask({ kind: "load" })
       return reply.error ? { ok: false, message: `could not load the Kokoro voice: ${reply.error}` } : { ok: true }
     },
 
     async synthesize(text) {
       const reply = await ask({ kind: "synthesize", text })
-      if (!reply.wav) throw new Error(reply.error ?? "Kokoro returned no audio")
-      return reply.wav
+      if (!reply.samples) throw new Error(reply.error ?? "Kokoro returned no audio")
+      return reply.samples
     },
-
-    play: playWav,
   }
 }

@@ -8,7 +8,7 @@ import type { PermissionMode, SessionEvent } from "@adcode/protocol"
 import { createSessionController } from "../src/controller"
 import { createFileState } from "../src/file-state"
 import { DEFAULT_MODELS_CONFIG } from "../src/models"
-import type { ProviderEvent } from "../src/provider"
+import type { ModelProvider, ProviderEvent } from "../src/provider"
 import { createFakeProvider } from "../src/providers/fake"
 import { createMemoryStore } from "../src/stores/memory"
 import { defineTool } from "../src/tool"
@@ -131,6 +131,33 @@ test("a message sent mid-turn queues and runs after the turn", async () => {
   const users = events.flatMap((event) => (event.type === "user" ? [event.text] : []))
   expect(users).toEqual(["one", "two"])
   expect(controller.state().queue).toEqual([])
+})
+
+test("a client's instructions reach the model on every later turn until removed", async () => {
+  const fake = createFakeProvider([reply("first"), reply("second")])
+  const systemTexts: string[] = []
+  const provider: ModelProvider = {
+    ...fake,
+    stream(request, signal) {
+      const system = request.messages.filter((message) => message.role === "system")
+      systemTexts.push(system.flatMap((message) => message.content.flatMap((block) => (block.type === "text" ? [block.text] : []))).join("\n"))
+      return fake.stream(request, signal)
+    },
+  }
+  const controller = createSessionController({
+    deps: { store: createMemoryStore(), tools: [], cwd: process.cwd(), files: createFileState() },
+    models: DEFAULT_MODELS_CONFIG,
+    model: "fake",
+    provider,
+  })
+  const remove = controller.instruct("Replies are read aloud.")
+  controller.send("one")
+  await controller.idle()
+  remove()
+  controller.send("two")
+  await controller.idle()
+  expect(systemTexts[0]).toContain("Replies are read aloud.")
+  expect(systemTexts[1]).not.toContain("Replies are read aloud.")
 })
 
 test("a resumed session carries its messages, tool displays, and usage", async () => {

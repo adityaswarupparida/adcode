@@ -1,10 +1,10 @@
-// Voice as a session controller client: what the microphone hears becomes a
-// message, and replies are read aloud sentence by sentence as they stream in.
+// Voice as a session controller client: what the microphone hears becomes a message,
+// and what the model chose to say aloud is spoken while the rest streams on screen.
 
 import type { PreflightResult, SessionController } from "@adcode/core"
 import type { SessionEvent } from "@adcode/protocol"
 import { createUtteranceDetector, FRAME_BYTES, type DetectorOptions } from "./audio"
-import { createNarrator } from "./narrator"
+import { createNarrator, SAY_CLOSE, SAY_OPEN } from "./narrator"
 
 /**
  * The microphone as raw audio: 16 kHz mono signed 16-bit little-endian PCM, in
@@ -24,28 +24,48 @@ export type Transcriber = {
   transcribe(audio: Int16Array, signal: AbortSignal): Promise<TranscribeResult>
 }
 
-/**
- * Text to speech in two steps, so the next sentence can be synthesized while the
- * current one plays. `synthesize` returns a WAV file's bytes; `play` resolves when
- * playback ends or `signal` cuts it off.
- */
+// The rate of speech between a Speaker and a Player, mono 16-bit; it is Kokoro's own.
+export const SPEECH_SAMPLE_RATE = 24_000
+
+/** Text to speech: the text spoken, as SPEECH_SAMPLE_RATE samples. */
 export type Speaker = {
   preflight(): Promise<PreflightResult>
-  synthesize(text: string): Promise<Uint8Array>
-  play(wav: Uint8Array, signal: AbortSignal): Promise<void>
+  synthesize(text: string): Promise<Int16Array>
+}
+
+/**
+ * Where speech is heard. `open` starts one stretch of speech, cut off if `signal`
+ * aborts: clips passed to `play` follow each other without a gap, and `play` resolves
+ * just before its clip ends so the next can follow. `close` resolves once all of it
+ * has been heard.
+ */
+export type Player = {
+  preflight(): Promise<PreflightResult>
+  open(signal: AbortSignal): Playback
+}
+
+export type Playback = {
+  play(samples: Int16Array): Promise<void>
+  close(): Promise<void>
 }
 
 // "starting" covers the checks and model loading; "hearing" means speech is under way;
 // "transcribing" that a phrase is being turned into text.
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing" | "speaking"
 
-export type VoiceEvent = { type: "state"; state: VoiceState } | { type: "error"; message: string }
+// A caption is the words of the current stretch of speech heard so far, paced by their
+// length since the player doesn't report progress; it is empty once the speech ends.
+export type VoiceEvent =
+  | { type: "state"; state: VoiceState }
+  | { type: "caption"; text: string }
+  | { type: "error"; message: string }
 
 export type VoiceParams = {
   controller: SessionController
   microphone: Microphone
   transcriber: Transcriber
   speaker: Speaker
+  player: Player
   detector?: DetectorOptions
 }
 
@@ -66,9 +86,36 @@ export type Voice = {
   subscribe(listener: (event: VoiceEvent) => void): () => void
 }
 
+// Asks the model to write what it says aloud apart from what it shows, since a reply
+// written for the screen sounds like a document read out.
+export const SPOKEN_REPLY_INSTRUCTIONS = `The user is talking with you by voice, so you speak to them as well as write. Put what you say aloud in ${SAY_OPEN}...${SAY_CLOSE} at the start of each reply, written for the ear: plain spoken sentences, the way you would talk to a colleague sitting next to you, with no code, file paths, markdown or lists. Say as much as the moment needs: a sentence or two after routine work, more when they asked you to explain something, and a question when you need their input. Before using a tool, a short note like ${SAY_OPEN}Let me check the tests.${SAY_CLOSE} keeps them in the loop. Everything after the block is only shown on screen, so put code, diffs, lists and details there, without repeating what you said.`
+
+// Played the moment a phrase is understood, the way a person answers before thinking.
+const ACKNOWLEDGEMENTS = ["Okay.", "Sure.", "Got it.", "Alright."]
+// A clip waiting its turn takes in the pieces after it, but only up to half again the
+// length of the clip before it: Kokoro takes about half a clip's length to make it, so
+// a clip that size is ready before the one ahead finishes playing.
+const MIN_CLIP_CHARS = 40
+const CLIP_GROWTH = 1.5
+// How long the last words stay on screen once the speech ends.
+const CAPTION_LINGER_MS = 1500
 const PERMISSION_CUE = "I need your permission to continue."
 const FAILURE_CUE = "Something went wrong. The error is on screen."
 const DONE_CUE = "Done. The details are on screen."
+
+// The text before one tool call, or the final answer. `step` is set once a tool call
+// follows it; `spoken` once any of it was sent to be said.
+type Segment = { step: boolean; spoken: boolean }
+
+// One thing to say. Its text can grow to `max_chars` until its synthesis starts.
+type Clip = {
+  text: string
+  segment?: Segment
+  max_chars: number
+  started: boolean
+  dropped: boolean
+  audio: Promise<Int16Array | undefined>
+}
 
 export function createVoice(params: VoiceParams): Voice {
   const listeners = new Set<(event: VoiceEvent) => void>()
@@ -77,23 +124,30 @@ export function createVoice(params: VoiceParams): Voice {
   let state: VoiceState = "off"
   let capture: AbortController | undefined
   let unsubscribe: (() => void) | undefined
+  let removeInstructions: (() => void) | undefined
   let leftover = new Uint8Array(0)
   let transcriptions = Promise.resolve()
+  let segment: Segment = { step: false, spoken: false }
   const speech = {
-    // Each sentence's audio, in speaking order.
-    queue: [] as Promise<Uint8Array | undefined>[],
-    // Sentences are synthesized one at a time, each as soon as it's written, so the
-    // next is usually ready before the one playing ends.
+    // Clips in speaking order, the one playing excluded.
+    queue: [] as Clip[],
+    // The clip made last in this stretch of speech, which sets how far the next may grow.
+    newest: undefined as Clip | undefined,
+    // Clips are synthesized one at a time, each as soon as the one before is done, so
+    // the next is usually ready before the one playing ends.
     synthesis: Promise.resolve() as Promise<unknown>,
-    // True from the first sentence until the queue runs dry, gaps for synthesis included.
+    // True from the first clip until the queue runs dry, waits for synthesis included.
     active: false,
     playback: undefined as AbortController | undefined,
     // Bumped by hush, so audio synthesized before it is thrown away.
     generation: 0,
     // Set by hush for the rest of the turn; a new message clears it.
     quiet: false,
-    // Whether anything was queued this turn, so a silent turn can still say it finished.
-    queued: false,
+    acknowledgements: [] as { text: string; samples: Int16Array }[],
+    // Everything this stretch of speech has said, and the timers revealing the clip playing.
+    said: "",
+    caption: "",
+    caption_timers: [] as ReturnType<typeof setTimeout>[],
   }
 
   const emit = (event: VoiceEvent) => listeners.forEach((listener) => listener(event))
@@ -124,9 +178,39 @@ export function createVoice(params: VoiceParams): Voice {
     return true
   }
 
+  const setCaption = (text: string) => {
+    if (text === speech.caption) return
+    speech.caption = text
+    emit({ type: "caption", text })
+  }
+
+  const stopCaptionTimers = () => speech.caption_timers.splice(0).forEach((timer) => clearTimeout(timer))
+
+  // A clip's words appear as they're heard, each after a share of the clip's length in
+  // proportion to the characters before it.
+  const caption = (text: string, seconds: number) => {
+    stopCaptionTimers()
+    if (speech.said) setCaption(speech.said)
+    const before = speech.said ? `${speech.said} ` : ""
+    speech.said = `${before}${text}`
+    const words = text.split(/\s+/).filter(Boolean)
+    let offset = 0
+    words.forEach((word, index) => {
+      const delay = (offset / text.length) * seconds * 1000
+      offset += word.length + 1
+      const shown = `${before}${words.slice(0, index + 1).join(" ")}`
+      speech.caption_timers.push(setTimeout(() => setCaption(shown), delay))
+    })
+  }
+
   const finishSpeaking = () => {
     speech.active = false
     speech.playback = undefined
+    speech.newest = undefined
+    stopCaptionTimers()
+    if (speech.said) setCaption(speech.said)
+    speech.said = ""
+    speech.caption_timers.push(setTimeout(() => setCaption(""), CAPTION_LINGER_MS))
     // Whatever the microphone half-heard during playback was the speaker itself.
     detector.reset()
     leftover = new Uint8Array(0)
@@ -134,16 +218,54 @@ export function createVoice(params: VoiceParams): Voice {
   }
 
   // `always` speaks even after a hush, for cues the user must hear.
-  const enqueue = (text: string, always = false) => {
+  const say = (text: string, from?: Segment, always = false) => {
     if (!flags.on || (speech.quiet && !always)) return
+    // A step's note not yet started is stale once there's something newer to say, so
+    // speech keeps up with the work instead of trailing it.
+    speech.queue = speech.queue.filter((clip) => {
+      if (clip.segment?.step) clip.dropped = true
+      return !clip.dropped
+    })
+    // While synthesis is busy, pieces of one segment gather into one clip, which sounds
+    // like one thought rather than lines read one by one.
+    const last = speech.queue.at(-1)
+    if (from && last?.segment === from && !last.started && last.text.length + text.length < last.max_chars) {
+      last.text += ` ${text}`
+      return
+    }
     const generation = speech.generation
-    const audio = speech.synthesis.then(() =>
-      generation === speech.generation ? params.speaker.synthesize(text).catch(() => undefined) : undefined,
-    )
-    speech.synthesis = audio
-    speech.queue.push(audio)
-    speech.queued = true
+    const max_chars = Math.max(MIN_CLIP_CHARS, CLIP_GROWTH * (speech.newest?.text.length ?? 0))
+    const clip: Clip = { text, segment: from, max_chars, started: false, dropped: false, audio: Promise.resolve(undefined) }
+    speech.newest = clip
+    clip.audio = speech.synthesis.then(() => {
+      clip.started = true
+      if (clip.dropped || generation !== speech.generation) return undefined
+      return params.speaker.synthesize(clip.text).catch(() => undefined)
+    })
+    speech.synthesis = clip.audio
+    speech.queue.push(clip)
     void speakQueue()
+  }
+
+  const acknowledge = () => {
+    const acknowledgement = speech.acknowledgements.shift()
+    if (!acknowledgement) return
+    speech.acknowledgements.push(acknowledgement)
+    const { text, samples } = acknowledgement
+    // Ahead of anything queued, since it answers what was just said.
+    speech.queue.unshift({ text, max_chars: 0, started: true, dropped: false, audio: Promise.resolve(samples) })
+    void speakQueue()
+  }
+
+  // Made once, after the speaker is ready, so each plays without a wait.
+  const prepareAcknowledgements = () => {
+    if (speech.acknowledgements.length > 0) return
+    for (const phrase of ACKNOWLEDGEMENTS) {
+      speech.synthesis = speech.synthesis.then(async () => {
+        const samples = await params.speaker.synthesize(phrase).catch(() => undefined)
+        if (samples?.length) speech.acknowledgements.push({ text: phrase, samples })
+      })
+    }
   }
 
   const speakQueue = async () => {
@@ -151,18 +273,29 @@ export function createVoice(params: VoiceParams): Voice {
     speech.active = true
     refresh()
     const generation = speech.generation
+    const abort = (speech.playback = new AbortController())
+    let playback: Playback | undefined
     for (let next = speech.queue.shift(); next; next = speech.queue.shift()) {
-      const wav = await next
+      const samples = await next.audio
       if (generation !== speech.generation) return
-      if (!wav) continue
-      const abort = (speech.playback = new AbortController())
-      await params.speaker.play(wav, abort.signal).catch(() => undefined)
+      if (!samples?.length) continue
+      // Opened once there's audio, so waiting for the first clip isn't spent playing silence.
+      playback ??= params.player.open(abort.signal)
+      caption(next.text, samples.length / SPEECH_SAMPLE_RATE)
+      await playback.play(samples).catch(() => undefined)
       if (generation !== speech.generation) return
     }
+    await playback?.close().catch(() => undefined)
+    if (generation !== speech.generation) return
     finishSpeaking()
+    // A clip queued while the last one played out gets its own stretch.
+    void speakQueue()
   }
 
-  const narrator = createNarrator((sentence) => enqueue(sentence))
+  const narrator = createNarrator((text) => {
+    segment.spoken = true
+    say(text, segment)
+  })
 
   const transcribe = (audio: Int16Array, signal: AbortSignal) => {
     flags.transcribing += 1
@@ -176,7 +309,9 @@ export function createVoice(params: VoiceParams): Voice {
       refresh()
       if (signal.aborted) return
       if (!result.ok) return emit({ type: "error", message: `could not transcribe: ${result.message}` })
-      if (result.text) params.controller.send(result.text)
+      if (!result.text) return
+      acknowledge()
+      params.controller.send(result.text)
     })
   }
 
@@ -208,23 +343,25 @@ export function createVoice(params: VoiceParams): Voice {
       // that reply finishes first, since the user asked for both.
       case "user":
         speech.quiet = false
-        speech.queued = false
+        segment = { step: false, spoken: false }
         return
       case "text":
         narrator.feed(event.text)
         return
       case "tool_use":
         narrator.flush()
+        segment.step = true
+        segment = { step: false, spoken: false }
         return
       case "permission_request":
-        enqueue(PERMISSION_CUE, true)
+        say(PERMISSION_CUE, undefined, true)
         return
       case "turn_end":
         // An interrupted turn stops talking and drops what it hadn't said yet.
         if (event.reason === "aborted") hush()
         narrator.flush()
-        if (event.reason === "error") enqueue(FAILURE_CUE, true)
-        if (event.reason === "completed" && !speech.queued) enqueue(DONE_CUE)
+        if (event.reason === "error") say(FAILURE_CUE, undefined, true)
+        if (event.reason === "completed" && !segment.spoken) say(DONE_CUE)
         return
     }
   }
@@ -238,6 +375,8 @@ export function createVoice(params: VoiceParams): Voice {
     capture = undefined
     unsubscribe?.()
     unsubscribe = undefined
+    removeInstructions?.()
+    removeInstructions = undefined
     detector.reset()
     leftover = new Uint8Array(0)
     hush()
@@ -249,7 +388,12 @@ export function createVoice(params: VoiceParams): Voice {
       if (flags.on || flags.starting) return flags.on
       flags.starting = true
       refresh()
-      const checks = await Promise.all([params.microphone.preflight(), params.transcriber.preflight(), params.speaker.preflight()])
+      const checks = await Promise.all([
+        params.microphone.preflight(),
+        params.transcriber.preflight(),
+        params.speaker.preflight(),
+        params.player.preflight(),
+      ])
       if (!flags.starting) return false
       flags.starting = false
       const problems = checks.flatMap((check) => (check.ok ? [] : [check.message]))
@@ -259,8 +403,10 @@ export function createVoice(params: VoiceParams): Voice {
         return false
       }
       flags.on = true
+      prepareAcknowledgements()
       const abort = (capture = new AbortController())
       unsubscribe = params.controller.subscribe(onSessionEvent)
+      removeInstructions = params.controller.instruct(SPOKEN_REPLY_INSTRUCTIONS)
       refresh()
       void params.microphone
         .capture(abort.signal, (chunk) => onAudio(chunk, abort.signal))

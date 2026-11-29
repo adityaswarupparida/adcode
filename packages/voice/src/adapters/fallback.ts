@@ -2,7 +2,7 @@ import type { PreflightResult } from "@adcode/core"
 import type { Speaker } from "../voice"
 
 // The first speaker whose preflight passes, tried in order. Until a preflight passes,
-// it synthesizes nothing and plays nothing.
+// it synthesizes nothing.
 export function firstAvailableSpeaker(speakers: Speaker[]): Speaker {
   let chosen: Speaker | undefined
   return {
@@ -20,11 +20,7 @@ export function firstAvailableSpeaker(speakers: Speaker[]): Speaker {
     },
 
     async synthesize(text) {
-      return (await chosen?.synthesize(text)) ?? new Uint8Array()
-    },
-
-    async play(wav, signal) {
-      await chosen?.play(wav, signal)
+      return (await chosen?.synthesize(text)) ?? new Int16Array()
     },
   }
 }

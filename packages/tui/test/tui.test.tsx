@@ -13,7 +13,7 @@ import {
   DEFAULT_MODELS_CONFIG,
   type ProviderEvent,
 } from "@adcode/core"
-import { createVoice, type Voice } from "@adcode/voice"
+import { createVoice, type Voice, type VoiceEvent } from "@adcode/voice"
 import { App } from "../src/index"
 
 function setup(turns: ProviderEvent[][], show_thinking = false) {
@@ -232,7 +232,8 @@ function quietVoice(controller: ReturnType<typeof setup>["controller"], ready = 
       preflight: async () => (ready ? { ok: true } : { ok: false, message: "voice needs whisper.cpp" }),
       transcribe: async () => ({ ok: true, text: "" }),
     },
-    speaker: { preflight: async () => ({ ok: true }), synthesize: async () => new Uint8Array(), play: async () => {} },
+    speaker: { preflight: async () => ({ ok: true }), synthesize: async () => new Int16Array() },
+    player: { preflight: async () => ({ ok: true }), open: () => ({ play: async () => {}, close: async () => {} }) },
   })
 }
 
@@ -260,5 +261,42 @@ test("/voice with a missing piece says what to install and stays off", async () 
   await settle()
   expect(allOutput(app)).toContain("✗ voice needs whisper.cpp")
   expect(app.lastFrame()).not.toContain("listening")
+  app.unmount()
+})
+
+test("what the voice is saying shows as a caption under the input", async () => {
+  const { controller } = setup([])
+  const listeners = new Set<(event: VoiceEvent) => void>()
+  const voice: Voice = {
+    start: async () => true,
+    stop: () => {},
+    hush: () => false,
+    state: () => "speaking",
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  const app = render(<App controller={controller} voice={voice} />)
+  await settle()
+  listeners.forEach((listener) => listener({ type: "caption", text: "I fixed the retry" }))
+  await settle()
+  const frame = app.lastFrame() ?? ""
+  expect(frame).toContain("♪ I fixed the retry")
+  expect(frame.indexOf("♪ I fixed the retry")).toBeGreaterThan(frame.lastIndexOf("› "))
+  listeners.forEach((listener) => listener({ type: "caption", text: "" }))
+  await settle()
+  expect(app.lastFrame()).not.toContain("♪")
+  app.unmount()
+})
+
+test("a reply's <say> tags aren't shown; what was said reads as its opening", async () => {
+  const { controller, app } = setup([
+    [{ type: "text", text: "<say>I fixed the retry.</say>\n\nThe loop now waits." }, { type: "done", stop_reason: "end_turn" }],
+  ])
+  await sendAndFinish(controller, app, "fix it")
+  expect(allOutput(app)).toContain("I fixed the retry.")
+  expect(allOutput(app)).not.toContain("<say>")
+  expect(allOutput(app)).not.toContain("</say>")
   app.unmount()
 })

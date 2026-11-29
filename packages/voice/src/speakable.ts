@@ -68,9 +68,10 @@ function spokenCode(code: string): string {
   return code.split("/").filter(Boolean).at(-1) ?? code
 }
 
-// Each block ends a sentence, so list items and headings get a pause between them.
+// Each block ends a sentence, so list items and headings get a pause between them. A
+// piece already ending in punctuation, like a clause spoken ahead of its sentence, keeps it.
 function sentence(text: string): string {
   const trimmed = text.trim()
   if (!trimmed) return ""
-  return /[.!?:;]$/.test(trimmed) ? trimmed : `${trimmed}.`
+  return /[.!?:;,—]$/.test(trimmed) ? trimmed : `${trimmed}.`
 }

@@ -6,7 +6,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { render, Box, Static, Text, useApp, useInput, useStdout } from "ink"
 import type { SessionController } from "@adcode/core"
 import type { Message, SessionEvent, ToolDisplay } from "@adcode/protocol"
-import type { Voice, VoiceState } from "@adcode/voice"
+import { withoutSayTags, type Voice, type VoiceState } from "@adcode/voice"
 import { markdownLines, type Span } from "./markdown"
 
 // `resume` is a session to load once the TUI is listening, so its history shows.
@@ -217,10 +217,12 @@ export function App({ controller, resume, show_thinking = false, voice, start_vo
   }, [controller, resume])
 
   const [voiceState, setVoiceState] = useState<VoiceState>("off")
+  const [caption, setCaption] = useState("")
   useEffect(() => {
     if (!voice) return
     const unsubscribe = voice.subscribe((event) => {
       if (event.type === "state") return setVoiceState(event.state)
+      if (event.type === "caption") return setCaption(event.text)
       push({ kind: "error", text: event.message })
     })
     if (start_voice) void startVoice(voice)
@@ -335,7 +337,20 @@ export function App({ controller, resume, show_thinking = false, voice, start_vo
           <Text dimColor>{rule}</Text>
         </>
       )}
+      {caption ? <Caption text={caption} cols={cols} /> : null}
     </>
+  )
+}
+
+// What Ade is saying, on one line that keeps the latest words in view as they're spoken.
+function Caption({ text, cols }: { text: string; cols: number }) {
+  return (
+    <Box width={cols}>
+      <Box flexShrink={0}>
+        <Text color={ACCENT}>{"♪ "}</Text>
+      </Box>
+      <Text wrap="truncate-start">{text}</Text>
+    </Box>
   )
 }
 
@@ -468,7 +483,7 @@ const BlockView = memo(function BlockView({ block, cwd, cols }: { block: Block; 
 
 // The prefix sits in its own column so wrapped text keeps the list or quote indent.
 function Markdown({ text, width }: { text: string; width: number }) {
-  const lines = useMemo(() => markdownLines(text, width), [text, width])
+  const lines = useMemo(() => markdownLines(withoutSayTags(text), width), [text, width])
   return (
     <Box flexDirection="column">
       {lines.map((line, index) => (

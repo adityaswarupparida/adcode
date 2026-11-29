@@ -39,10 +39,11 @@ bun start --voice                           # talk to the agent and hear its rep
 
 ### Voice
 
-Voice mode listens to the microphone, sends each spoken phrase as a message, and reads replies aloud
-sentence by sentence as they stream in, step notes included (code and tables stay on screen). A
-question asked while Ade works waits its turn rather than cutting off the reply before it, and Ade
-never starts talking while you're mid-phrase. It runs entirely on your machine:
+Voice mode listens to the microphone and sends each spoken phrase as a message, with a quick "Okay"
+the moment it's understood. Ade talks to you the way a colleague would: it writes what it says aloud
+apart from what it shows, so you hear a spoken answer and short notes as it works, while code, lists
+and details stay on screen. A caption under the input shows the words as they're spoken. A question asked while Ade works waits its turn rather than cutting off the reply before it,
+and Ade never starts talking while you're mid-phrase. It runs entirely on your machine:
 
 ```sh
 brew install whisper-cpp                    # speech to text
@@ -50,11 +51,12 @@ curl -L --create-dirs -o ~/.adcode/voice/ggml-base.en.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
 ```
 
-Recording uses `ffmpeg` or sox's `rec`. Replies are spoken by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M)
+Recording uses `ffmpeg` or sox's `rec`, and playback `ffmpeg` (macOS), `paplay`, `aplay` or sox's
+`play`. Replies are spoken by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M)
 (Apache 2.0), which runs on the CPU in its own process and downloads its model (about 330 MB) into `~/.adcode/voice/kokoro`
 the first time voice starts; if it can't load, macOS's `say` speaks instead. The microphone is muted
 while a reply plays, so headphones aren't required; Esc cuts a reply short. `ADCODE_KOKORO_VOICE`
-picks another voice (e.g. `am_michael`, `bf_emma`), and `ADCODE_WHISPER_MODEL` points at a different
+picks another voice than `af_bella` (e.g. `af_heart`, `am_michael`, `bf_emma`), and `ADCODE_WHISPER_MODEL` points at a different
 Whisper model (a non-`.en` one understands other languages).
 
 ## Layout

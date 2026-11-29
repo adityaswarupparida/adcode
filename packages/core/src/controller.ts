@@ -54,6 +54,9 @@ export type SessionController = {
   subscribe(listener: (event: SessionEvent) => void): () => void
   state(): ControllerState
   send(text: string): void
+  // Adds standing instructions for the model to every turn that starts from now on, until
+  // the returned function removes them; a client uses it to say how it shows replies.
+  instruct(text: string): () => void
   // Stops the running turn, denies any open permission ask, and drops the queue.
   interrupt(): void
   resolvePermission(id: string, answer: PermissionAnswer): void
@@ -93,6 +96,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
     prompt_tokens: undefined as number | undefined,
     outbox: [] as SessionEvent[],
     delivering: false,
+    client_instructions: [] as string[],
   }
 
   // A listener may send a command that emits (answering an ask, say). Those events
@@ -107,6 +111,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
     state.delivering = false
   }
   const notice = (text: string) => emit({ type: "notice", text })
+  const instructions = () => [params.deps.instructions, ...state.client_instructions].filter(Boolean).join("\n\n") || undefined
 
   const ask: PermissionAsker = (tool, input) => {
     if (always.has(allowKey(tool.name, input))) return Promise.resolve("allow")
@@ -148,7 +153,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
 
     const before = await params.checkpoints?.snapshot()
     const abort = (state.abort = new AbortController())
-    const deps: LoopDeps = { ...params.deps, provider: state.provider, permission }
+    const deps: LoopDeps = { ...params.deps, instructions: instructions(), provider: state.provider, permission }
     try {
       const turn = run({
         session_id,
@@ -254,6 +259,14 @@ export function createSessionController(params: SessionControllerParams): Sessio
       void drain(trimmed)
     },
 
+    instruct(text) {
+      state.client_instructions.push(text)
+      return () => {
+        const index = state.client_instructions.indexOf(text)
+        if (index >= 0) state.client_instructions.splice(index, 1)
+      }
+    },
+
     interrupt() {
       if (state.queue.length > 0) {
         state.queue.length = 0
@@ -298,7 +311,7 @@ export function createSessionController(params: SessionControllerParams): Sessio
       if (busy()) return
       const conversation = state.conversation
       if (!conversation.id) return notice("nothing to compact yet")
-      const budget = contextBudget({ ...params.deps, provider: state.provider })
+      const budget = contextBudget({ ...params.deps, instructions: instructions(), provider: state.provider })
       if (!budget) return notice("compaction is unavailable for this model")
 
       setRunning(true)
