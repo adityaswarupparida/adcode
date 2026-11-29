@@ -4,6 +4,7 @@
 import type { PreflightResult, SessionController } from "@adcode/core"
 import type { SessionEvent } from "@adcode/protocol"
 import { createUtteranceDetector, FRAME_BYTES, type DetectorOptions } from "./audio"
+import { interruptionIntent, isEcho } from "./interruption"
 import { createNarrator, SAY_CLOSE, SAY_OPEN } from "./narrator"
 import { spokenAnswer, spokenQuestion } from "./permission"
 
@@ -67,14 +68,20 @@ export type VoiceParams = {
   transcriber: Transcriber
   speaker: Speaker
   player: Player
+  // Whether speech plays on headphones, which the microphone can't hear; then it stays on
+  // while Ade talks, so the user can interrupt by talking. Without this check, the
+  // microphone is off whenever Ade talks.
+  headphones?: () => Promise<boolean>
   detector?: DetectorOptions
 }
 
 /**
- * Hands-free use of a session. The microphone is ignored while a reply plays, so
- * the speaker's own voice never becomes a message, and a reply waits while the user
- * is mid-phrase, so it never talks over them. A permission ask is asked aloud, and a
- * spoken "yes", "always" or "no" answers it.
+ * Hands-free use of a session. A reply waits while the user is mid-phrase, so it never
+ * talks over them. On headphones the user can talk over it: it stops at once, then
+ * carries on after "go on", ends after "stop", or gives way to what they said. On
+ * speakers the microphone is ignored while a reply plays, so Ade's own voice never
+ * becomes a message. A permission ask is asked aloud, and a spoken "yes", "always" or
+ * "no" answers it.
  */
 export type Voice = {
   // False, with an error event naming what is missing, if a piece isn't installed. A
@@ -84,6 +91,8 @@ export type Voice = {
   // Cuts off the reply being read aloud and keeps the rest of that turn quiet; listening
   // carries on. False if nothing was playing.
   hush(): boolean
+  // Only on headphones, where the microphone can stay on while Ade talks.
+  interruptible(): boolean
   state(): VoiceState
   subscribe(listener: (event: VoiceEvent) => void): () => void
 }
@@ -101,6 +110,9 @@ const MIN_CLIP_CHARS = 40
 const CLIP_GROWTH = 1.5
 // How long the last words stay on screen once the speech ends.
 const CAPTION_LINGER_MS = 1500
+// Headphones go on and off, so whether they're in is checked again at most this often,
+// as speech starts.
+const HEADPHONE_CHECK_MS = 10_000
 const FAILURE_CUE = "Something went wrong. The error is on screen."
 const DONE_CUE = "Done. The details are on screen."
 
@@ -133,6 +145,7 @@ export function createVoice(params: VoiceParams): Voice {
   let segment: Segment = { step: false, spoken: false }
   // Permission asks waiting for an answer, oldest first.
   const asks: string[] = []
+  const headphones = { on: false, checked_at: 0 }
   const speech = {
     // Clips in speaking order, the one playing excluded.
     queue: [] as Clip[],
@@ -148,6 +161,12 @@ export function createVoice(params: VoiceParams): Voice {
     generation: 0,
     // Set by hush for the rest of the turn; a new message clears it.
     quiet: false,
+    // Whether the microphone stays on during this stretch of speech.
+    interruptible: false,
+    // Stopped by the user talking over it; what's left waits until their phrase is understood.
+    paused: false,
+    // What the last stretch said, to tell Ade's own voice leaking into the microphone from the user's.
+    recent: "",
     acknowledgements: [] as { text: string; samples: Int16Array }[],
     // Everything this stretch of speech has said, and the timers revealing the clip playing.
     said: "",
@@ -173,14 +192,40 @@ export function createVoice(params: VoiceParams): Voice {
     emit({ type: "state", state })
   }
 
-  const hush = () => {
-    if (!speech.active) return false
+  // Drops what is left to say and keeps the rest of the turn quiet.
+  const silence = () => {
     speech.generation += 1
     speech.queue.length = 0
     speech.playback?.abort()
+    speech.paused = false
     speech.quiet = true
-    finishSpeaking()
+  }
+
+  const hush = () => {
+    if (!speech.active && !speech.paused) return false
+    silence()
+    if (speech.active) finishSpeaking()
     return true
+  }
+
+  const pause = () => {
+    if (!speech.active || speech.paused) return
+    speech.paused = true
+    speech.playback?.abort()
+  }
+
+  const resume = () => {
+    speech.paused = false
+    void speakQueue()
+  }
+
+  const checkHeadphones = () => {
+    const check = params.headphones
+    if (!check || performance.now() - headphones.checked_at < HEADPHONE_CHECK_MS) return
+    headphones.checked_at = performance.now()
+    void check()
+      .then((on) => (headphones.on = on))
+      .catch(() => undefined)
   }
 
   const setCaption = (text: string) => {
@@ -214,11 +259,14 @@ export function createVoice(params: VoiceParams): Voice {
     speech.newest = undefined
     stopCaptionTimers()
     if (speech.said) setCaption(speech.said)
+    speech.recent = speech.said
     speech.said = ""
     speech.caption_timers.push(setTimeout(() => setCaption(""), CAPTION_LINGER_MS))
-    // Whatever the microphone half-heard during playback was the speaker itself.
-    detector.reset()
-    leftover = new Uint8Array(0)
+    // A microphone kept off during playback half-heard only the speaker, if anything.
+    if (!speech.interruptible) {
+      detector.reset()
+      leftover = new Uint8Array(0)
+    }
     refresh()
   }
 
@@ -275,8 +323,10 @@ export function createVoice(params: VoiceParams): Voice {
   }
 
   const speakQueue = async () => {
-    if (speech.active || flags.hearing || speech.queue.length === 0) return
+    if (speech.active || speech.paused || flags.hearing || speech.queue.length === 0) return
     speech.active = true
+    speech.interruptible = headphones.on
+    checkHeadphones()
     refresh()
     const generation = speech.generation
     const abort = (speech.playback = new AbortController())
@@ -290,6 +340,11 @@ export function createVoice(params: VoiceParams): Voice {
       caption(next.text, samples.length / SPEECH_SAMPLE_RATE)
       await playback.play(samples).catch(() => undefined)
       if (generation !== speech.generation) return
+      // Paused by the user talking: the clip they cut off is heard again, whole, on resuming.
+      if (abort.signal.aborted) {
+        speech.queue.unshift(next)
+        break
+      }
     }
     await playback?.close().catch(() => undefined)
     if (generation !== speech.generation) return
@@ -314,19 +369,41 @@ export function createVoice(params: VoiceParams): Voice {
       flags.transcribing -= 1
       refresh()
       if (signal.aborted) return
+      const text = result.ok ? result.text : ""
+      if (speech.paused && !interruptionTakesOver(text)) return
       if (!result.ok) return emit({ type: "error", message: `could not transcribe: ${result.message}` })
-      if (!result.text) return
+      if (!text) return
       acknowledge()
       // While an ask is open, a short yes or no answers it; anything else is a message.
       const ask = asks[0]
-      const answer = ask ? spokenAnswer(result.text) : undefined
+      const answer = ask ? spokenAnswer(text) : undefined
       if (ask && answer) return params.controller.resolvePermission(ask, answer)
-      params.controller.send(result.text)
+      params.controller.send(text)
     })
   }
 
+  // What the user said over Ade either settles the pause itself (false) or is a message
+  // or an answer to handle as usual (true), with the old speech dropped unless it's an answer.
+  const interruptionTakesOver = (text: string) => {
+    const intent = interruptionIntent(text)
+    if (!text || intent === "resume" || isEcho(text, speech.recent)) {
+      resume()
+      return false
+    }
+    if (intent === "stop") {
+      silence()
+      return false
+    }
+    if (asks[0] && spokenAnswer(text)) {
+      resume()
+      return true
+    }
+    silence()
+    return true
+  }
+
   const onAudio = (chunk: Uint8Array, signal: AbortSignal) => {
-    if (speech.active) return
+    if (speech.active && !speech.interruptible) return
     const bytes = new Uint8Array(leftover.length + chunk.length)
     bytes.set(leftover)
     bytes.set(chunk, leftover.length)
@@ -335,8 +412,15 @@ export function createVoice(params: VoiceParams): Voice {
     for (let offset = 0; offset < whole; offset += FRAME_BYTES) {
       // slice copies into a fresh buffer, which keeps the samples 2-byte aligned.
       const event = detector.push(new Int16Array(bytes.slice(offset, offset + FRAME_BYTES).buffer))
-      if (event?.type === "start") flags.hearing = true
-      if (event?.type === "discard") flags.hearing = false
+      if (event?.type === "start") {
+        flags.hearing = true
+        pause()
+      }
+      if (event?.type === "discard") {
+        flags.hearing = false
+        // A cough or a click isn't worth waiting on.
+        if (speech.paused) resume()
+      }
       if (event?.type === "end") {
         flags.hearing = false
         transcribe(event.audio, signal)
@@ -411,12 +495,12 @@ export function createVoice(params: VoiceParams): Voice {
       if (flags.on || flags.starting) return flags.on
       flags.starting = true
       refresh()
-      const checks = await Promise.all([
-        params.microphone.preflight(),
-        params.transcriber.preflight(),
-        params.speaker.preflight(),
-        params.player.preflight(),
+      const [checks, onHeadphones] = await Promise.all([
+        Promise.all([params.microphone.preflight(), params.transcriber.preflight(), params.speaker.preflight(), params.player.preflight()]),
+        params.headphones?.().catch(() => false) ?? false,
       ])
+      headphones.on = onHeadphones
+      headphones.checked_at = performance.now()
       if (!flags.starting) return false
       flags.starting = false
       const problems = checks.flatMap((check) => (check.ok ? [] : [check.message]))
@@ -444,6 +528,10 @@ export function createVoice(params: VoiceParams): Voice {
 
     stop,
     hush,
+
+    interruptible() {
+      return headphones.on
+    },
 
     state() {
       return state

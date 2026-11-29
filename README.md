@@ -42,10 +42,10 @@ bun start --voice                           # talk to the agent and hear its rep
 Voice mode listens to the microphone and sends each spoken phrase as a message, with a quick "Okay"
 the moment it's understood. Ade talks to you the way a colleague would: it writes what it says aloud
 apart from what it shows, so you hear a spoken answer and short notes as it works, while code, lists
-and details stay on screen. A caption under the input shows the words as they're spoken. When a
-tool needs permission, Ade asks what it's for ("Can I run bun test?"), and you can answer by saying
-yes, always or no. A question asked while Ade works waits its turn rather than cutting off the reply before it,
-and Ade never starts talking while you're mid-phrase. It runs entirely on your machine:
+and details stay on screen. A caption under the input shows the words as they're spoken. When a tool
+needs permission, Ade asks what it's for ("Can I run bun test?"), and you can answer by saying yes,
+always or no. A question asked while Ade works waits its turn rather than cutting off the reply
+before it, and Ade never starts talking while you're mid-phrase. It runs entirely on your machine:
 
 ```sh
 brew install whisper-cpp                    # speech to text
@@ -54,12 +54,18 @@ curl -L --create-dirs -o ~/.adcode/voice/ggml-base.en.bin \
 ```
 
 Recording uses `ffmpeg` or sox's `rec`, and playback `ffmpeg` (macOS), `paplay`, `aplay` or sox's
-`play`. Replies are spoken by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M)
-(Apache 2.0), which runs on the CPU in its own process and downloads its model (about 330 MB) into `~/.adcode/voice/kokoro`
-the first time voice starts; if it can't load, macOS's `say` speaks instead. The microphone is muted
-while a reply plays, so headphones aren't required; Esc cuts a reply short. `ADCODE_KOKORO_VOICE`
-picks another voice than `af_bella` (e.g. `af_heart`, `am_michael`, `bf_emma`), and `ADCODE_WHISPER_MODEL` points at a different
-Whisper model (a non-`.en` one understands other languages).
+`play`. Replies are spoken by [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0),
+which runs on the CPU in its own process and downloads its model (about 330 MB) into
+`~/.adcode/voice/kokoro` the first time voice starts; if it can't load, macOS's `say` speaks instead.
+
+On speakers the microphone is off while Ade talks, so it never hears itself, and Esc cuts a reply
+short. On headphones the microphone stays on, so you can talk over Ade: it stops at once, then
+carries on after "go on", drops the rest after "stop", or answers what you said instead.
+
+`ADCODE_KOKORO_VOICE` picks another voice than `af_bella` (e.g. `af_heart`, `am_michael`,
+`bf_emma`), `ADCODE_VOICE_HEADPHONES=1` or `0` overrides the headphone check, and
+`ADCODE_WHISPER_MODEL` points at a different Whisper model (a non-`.en` one understands other
+languages).
 
 ## Layout
 

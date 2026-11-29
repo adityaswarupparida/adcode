@@ -271,6 +271,7 @@ test("what the voice is saying shows as a caption under the input", async () => 
     start: async () => true,
     stop: () => {},
     hush: () => false,
+    interruptible: () => false,
     state: () => "speaking",
     subscribe: (listener) => {
       listeners.add(listener)

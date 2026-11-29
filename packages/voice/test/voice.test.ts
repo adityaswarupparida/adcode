@@ -39,8 +39,8 @@ const silentSpeaker: Speaker = { preflight: ready, synthesize: async () => new I
 const silentPlayer: Player = { preflight: ready, open: () => ({ play: async () => {}, close: async () => {} }) }
 
 // With `instant`, each clip ends at once; otherwise it plays until the test calls
-// `playback.finish()` or the voice cuts it off.
-function setup(turns: ProviderEvent[][], transcripts: string[], instant = false) {
+// `playback.finish()` or the voice cuts it off. `headphones` lets the user talk over it.
+function setup(turns: ProviderEvent[][], transcripts: string[], instant = false, options: { headphones?: boolean } = {}) {
   const fake = createFakeProvider(turns)
   const systemTexts: string[] = []
   const provider: ModelProvider = {
@@ -113,7 +113,8 @@ function setup(turns: ProviderEvent[][], transcripts: string[], instant = false)
       close: async () => {},
     }),
   }
-  const voice = createVoice({ controller, microphone, transcriber, speaker, player })
+  const headphones = options.headphones ? async () => true : undefined
+  const voice = createVoice({ controller, microphone, transcriber, speaker, player, headphones })
   const events: VoiceEvent[] = []
   voice.subscribe((event) => events.push(event))
   const session: SessionEvent[] = []
@@ -405,6 +406,91 @@ test("an ask answered on the keyboard before it's said aloud isn't said", async 
   await until(() => spoken.length === 2)
   playback.finish()
   expect(spoken).toEqual(["Let me check.", "The tests pass."])
+  voice.stop()
+})
+
+const explain = (text: string): ProviderEvent[] => [{ type: "text", text: `<say>${text}</say>` }, { type: "done", stop_reason: "end_turn" }]
+
+// Talks over a reply that is playing, then waits until the voice has paused for it.
+async function talkOver(context: ReturnType<typeof setup>) {
+  context.say(phrase(600))
+  await until(() => context.voice.state() === "hearing")
+  context.say(pause(1000))
+}
+
+test("on headphones, talking over Ade stops it at once, and \"go on\" picks up the clause it cut off", async () => {
+  const context = setup([explain("Here is a long answer about the loop.")], ["go on"], false, { headphones: true })
+  const { controller, voice, spoken, cut, session } = context
+  await voice.start()
+  expect(voice.interruptible()).toBe(true)
+  controller.send("explain the loop")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  await talkOver(context)
+  expect(cut).toEqual(["Here is a long answer about the loop."])
+  await until(() => spoken.length === 2)
+  expect(spoken[1]).toBe("Here is a long answer about the loop.")
+  expect(session.filter((event) => event.type === "user")).toHaveLength(1)
+  voice.stop()
+})
+
+test("on headphones, \"stop\" over Ade drops the rest and sends nothing", async () => {
+  const context = setup([explain("Here is a long answer about the loop.")], ["okay, stop"], false, { headphones: true })
+  const { controller, voice, spoken, session } = context
+  await voice.start()
+  controller.send("explain the loop")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  await talkOver(context)
+  await until(() => voice.state() === "listening")
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(spoken).toHaveLength(1)
+  expect(session.filter((event) => event.type === "user")).toHaveLength(1)
+  voice.stop()
+})
+
+test("on headphones, a question over Ade replaces what it was saying", async () => {
+  const context = setup([explain("Here is a long answer about the loop."), explain("The tests pass.")], ["what about the tests"], false, {
+    headphones: true,
+  })
+  const { controller, voice, spoken, playback, session } = context
+  await voice.start()
+  controller.send("explain the loop")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  await talkOver(context)
+  await until(() => spoken.length === 2)
+  expect(spoken[1]).toBe("Okay.")
+  playback.finish()
+  await until(() => spoken.length === 3)
+  expect(spoken[2]).toBe("The tests pass.")
+  expect(session).toContainEqual({ type: "user", text: "what about the tests" })
+  voice.stop()
+})
+
+test("on headphones, Ade's own voice leaking into the microphone doesn't interrupt it", async () => {
+  const context = setup([explain("Here is a long answer about the loop.")], ["a long answer about the loop"], false, { headphones: true })
+  const { controller, voice, spoken, session } = context
+  await voice.start()
+  controller.send("explain the loop")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  await talkOver(context)
+  await until(() => spoken.length === 2)
+  expect(spoken[1]).toBe("Here is a long answer about the loop.")
+  expect(session.filter((event) => event.type === "user")).toHaveLength(1)
+  voice.stop()
+})
+
+test("on headphones, a cough over Ade is too short to wait on, and it carries on", async () => {
+  const { controller, voice, say, spoken, heard } = setup([explain("Here is a long answer about the loop.")], [], false, { headphones: true })
+  await voice.start()
+  controller.send("explain the loop")
+  await controller.idle()
+  await until(() => spoken.length === 1)
+  say([...phrase(120), ...pause(1000)])
+  await until(() => spoken.length === 2)
+  expect(heard).toEqual([])
   voice.stop()
 })
 

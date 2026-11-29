@@ -76,7 +76,9 @@ export function App({ controller, resume, show_thinking = false, voice, start_vo
     setBlocks((prev) => [...prev, ...items.map((item) => ({ ...item, id: nextId.current++ }) as Block)])
   // A failed start has already reported what is missing through the voice's error event.
   const startVoice = async (target: Voice) => {
-    if (await target.start()) push({ kind: "notice", text: "voice on — speak and Ade answers aloud · esc stops a reply · /voice turns it off" })
+    if (!(await target.start())) return
+    const interrupt = target.interruptible() ? "talk over Ade or press esc to interrupt" : "esc stops a reply"
+    push({ kind: "notice", text: `voice on — speak and Ade answers aloud · ${interrupt} · /voice turns it off` })
   }
   // Read by the event handler, which subscribes once and so can't see state updates.
   const [showThinking, setShowThinking] = useState(show_thinking)
@@ -314,7 +316,7 @@ export function App({ controller, resume, show_thinking = false, voice, start_vo
       {/* Activity on the left, session state on the right, so the state never moves as activity comes and goes. */}
       <Box width={cols} justifyContent="space-between">
         <Text>
-          <VoiceIndicator state={voiceState} />
+          <VoiceIndicator state={voiceState} interruptible={voice?.interruptible() ?? false} />
           {busy ? <Text color={ACCENT}>{`${frames[tick % frames.length]} ${live.thinking ? "thinking" : "working"}… `}</Text> : null}
           {busy ? <Text dimColor>{`(${formatDuration(elapsed)} · ↓ ${formatTokens(turnTokens())} tokens · ctrl+c to stop)${queued}`}</Text> : null}
         </Text>
@@ -357,7 +359,7 @@ function Caption({ text, cols }: { text: string; cols: number }) {
 const ANSWERS = ["allow", "always", "deny"] as const
 
 // Leads the footer while voice is on, so it's clear whether the microphone is live.
-function VoiceIndicator({ state }: { state: VoiceState }) {
+function VoiceIndicator({ state, interruptible }: { state: VoiceState; interruptible: boolean }) {
   switch (state) {
     case "off":
       return null
@@ -370,7 +372,7 @@ function VoiceIndicator({ state }: { state: VoiceState }) {
     case "transcribing":
       return <Text color={ACCENT}>{"◌ transcribing…  "}</Text>
     case "speaking":
-      return <Text color={ACCENT}>{"♪ speaking · esc to stop  "}</Text>
+      return <Text color={ACCENT}>{interruptible ? "♪ speaking · talk or esc to interrupt  " : "♪ speaking · esc to stop  "}</Text>
   }
 }
 
